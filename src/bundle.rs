@@ -1,10 +1,11 @@
 //! A shielded transfer: building it, authorising it, verifying it, applying it to the ledger.
 //!
-//! A bundle has a fixed number of actions (`ACTIONS`, privacy_todo.md §5: padded, so the size
-//! leaks nothing). Each action spends one note and creates one; missing spends and outputs are
-//! filled with dummies of value 0. All actions are proven in **one** proof. Values balance across
-//! the actions: every action publishes `cv_net = [decayed(v_old) - v_new] V + [rcv] R`, and the
-//! binding signature under `sum rcv` shows the net value commitments add up to zero.
+//! A bundle has one of two sizes (`ACTION_SIZES`): 2 actions for payments, 8 for merging many
+//! small notes. It is padded to that size, so nothing but the size itself shows. Each action
+//! spends one note and creates one; missing spends and outputs are filled with dummies of value 0.
+//! All actions are proven in **one** proof. Values balance across the actions: every action
+//! publishes `cv_net = [decayed(v_old) - v_new] V + [rcv] R`, and the binding signature under
+//! `sum rcv` shows the net value commitments add up to zero.
 //!
 //! The custody split of E5 shows in the API: the community server builds and proves with the
 //! full viewing key (`build`), the device checks the transfer and signs each real spend
@@ -21,7 +22,7 @@ use halo2_proofs::{
     transcript::{Blake2bRead, Blake2bWrite, Challenge255},
 };
 use pasta_curves::{pallas, vesta};
-use rand::{CryptoRng, RngCore};
+use rand::{seq::SliceRandom, CryptoRng, RngCore};
 use reddsa::{
     orchard::{Binding, SpendAuth},
     Signature,
@@ -39,14 +40,21 @@ use crate::tree::{AnchorHistory, CommitmentTree, DoubleSpend, NullifierSet};
 pub type Base = pallas::Base;
 /// The production circuit: exact decay with the windowed factor chain.
 pub type ActionCircuit = ActionSliceCircuit<true, true>;
-/// Actions per bundle.
-pub const ACTIONS: usize = 2;
+/// The only numbers of actions a bundle may have, smallest first.
+pub const ACTION_SIZES: [usize; 2] = [2, 8];
+pub const MAX_ACTIONS: usize = ACTION_SIZES[ACTION_SIZES.len() - 1];
 /// Version of the circuit, so a verifying key can be picked (proto field `circuit_version`).
 pub const CIRCUIT_VERSION: u32 = 2;
-/// Size of the proof for `ACTIONS` actions. halo2 does not check that the transcript is used up,
-/// so without this bound trailing bytes would verify and the same bundle would exist in more
-/// than one encoding.
-pub const PROOF_SIZE: usize = 7936;
+/// Exact size of the proof for a number of actions, `None` for a number that is not allowed.
+/// halo2 does not check that the transcript is used up, so without this bound trailing bytes
+/// would verify and the same bundle would exist in more than one encoding.
+pub const fn proof_size(actions: usize) -> Option<usize> {
+    match actions {
+        2 => Some(7936),
+        8 => Some(23104),
+        _ => None,
+    }
+}
 
 const SIGHASH_PERSONALIZATION: &[u8; 16] = b"Gradido_Sighash_";
 
@@ -240,7 +248,9 @@ fn dummy_output(rng: &mut (impl RngCore + CryptoRng)) -> OutputInfo {
     OutputInfo::new(fvk.address(d), 0)
 }
 
-/// Builds and proves a bundle. `ovk` lets the sender recover its outputs later.
+/// Builds and proves a bundle of the smallest size that fits. `ovk` lets the sender recover its
+/// outputs later. Spends and outputs end up in random order, so their position does not show
+/// which are dummies, the payment or the change; callers must not rely on the order they gave.
 pub fn build(
     community: Base,
     anchor: Base,
@@ -250,12 +260,14 @@ pub fn build(
     ovk: Option<[u8; 32]>,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<UnauthorizedBundle, BuildError> {
-    if spends.len() > ACTIONS {
+    if spends.len() > MAX_ACTIONS {
         return Err(BuildError::TooManySpends);
     }
-    if outputs.len() > ACTIONS {
+    if outputs.len() > MAX_ACTIONS {
         return Err(BuildError::TooManyOutputs);
     }
+    let needed = spends.len().max(outputs.len());
+    let size = ACTION_SIZES.into_iter().find(|size| needed <= *size).expect("at most MAX_ACTIONS");
     if now >= 1 << crate::note::TIMESTAMP_BITS {
         return Err(BuildError::InvalidNote(NoteError::TimestampTooLarge));
     }
@@ -285,22 +297,25 @@ pub fn build(
     // pad both sides with dummies
     let mut spends: Vec<(SpendInfo, Option<SpendAuthorizingKey>)> =
         spends.into_iter().map(|s| (s, None)).collect();
-    while spends.len() < ACTIONS {
+    while spends.len() < size {
         let (spend, ask) = dummy_spend(community, now, rng);
         spends.push((spend, Some(ask)));
     }
     let mut outputs = outputs;
-    while outputs.len() < ACTIONS {
+    while outputs.len() < size {
         outputs.push(dummy_output(rng));
     }
+    // each side on its own, as in Orchard
+    spends.shuffle(rng);
+    outputs.shuffle(rng);
 
-    let mut circuits = Vec::with_capacity(ACTIONS);
-    let mut instances = Vec::with_capacity(ACTIONS);
-    let mut actions = Vec::with_capacity(ACTIONS);
-    let mut alphas = Vec::with_capacity(ACTIONS);
-    let mut rcvs = Vec::with_capacity(ACTIONS);
-    let mut dummy_asks = Vec::with_capacity(ACTIONS);
-    let mut openings = Vec::with_capacity(ACTIONS);
+    let mut circuits = Vec::with_capacity(size);
+    let mut instances = Vec::with_capacity(size);
+    let mut actions = Vec::with_capacity(size);
+    let mut alphas = Vec::with_capacity(size);
+    let mut rcvs = Vec::with_capacity(size);
+    let mut dummy_asks = Vec::with_capacity(size);
+    let mut openings = Vec::with_capacity(size);
 
     for ((spend, dummy_ask), output) in spends.into_iter().zip(outputs) {
         let old = spend.note.note;
@@ -553,19 +568,13 @@ impl Ledger {
     /// Checks a bundle against the current state without changing it. `sighash` is what the
     /// signatures cover: `Bundle::sighash()` standalone, the hash of `body_bytes` in a transaction.
     pub fn verify(&self, bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), VerifyError> {
-        if bundle.actions.len() != ACTIONS || bundle.spend_auth_sigs.len() != ACTIONS {
-            return Err(VerifyError::WrongActionCount);
-        }
-        if !self.tree.has_room_for(ACTIONS) {
+        if !self.tree.has_room_for(bundle.actions.len()) {
             return Err(VerifyError::TreeFull);
         }
         if !self.anchors.0.contains(&bundle.anchor) {
             return Err(VerifyError::UnknownAnchor);
         }
-        let nullifiers: Vec<Base> = bundle.actions.iter().map(|a| a.nullifier).collect();
-        let mut probe = NullifierSet::default();
-        probe.insert_all(&nullifiers).map_err(VerifyError::DoubleSpend)?;
-        for nf in &nullifiers {
+        for nf in &bundle.nullifiers() {
             if self.nullifiers.contains(nf) {
                 return Err(VerifyError::DoubleSpend(DoubleSpend(nf.to_repr())));
             }
@@ -599,15 +608,18 @@ impl Bundle {
     }
 }
 
-/// Proof and signatures only — everything that does not need the ledger state. The signatures
-/// are checked first: they are cheaper than the proof.
+/// Everything that does not need the ledger state: the number of actions, no note spent twice
+/// within the bundle, signatures and proof. The cheap checks come first.
 pub fn verify_bundle_crypto(bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), VerifyError> {
-    if bundle.actions.len() != ACTIONS || bundle.spend_auth_sigs.len() != ACTIONS {
+    let proof_size = proof_size(bundle.actions.len()).ok_or(VerifyError::WrongActionCount)?;
+    if bundle.spend_auth_sigs.len() != bundle.actions.len() {
         return Err(VerifyError::WrongActionCount);
     }
-    if bundle.proof.len() != PROOF_SIZE {
+    if bundle.proof.len() != proof_size {
         return Err(VerifyError::Proof);
     }
+    // each action is proven on its own, so the proof does not see that two spend the same note
+    NullifierSet::default().insert_all(&bundle.nullifiers()).map_err(VerifyError::DoubleSpend)?;
     for (i, (action, sig)) in bundle.actions.iter().zip(&bundle.spend_auth_sigs).enumerate() {
         if bool::from(action.rk.is_identity()) {
             return Err(VerifyError::SpendAuth(i));

@@ -1,4 +1,5 @@
-//! Writes one shielded bundle to two files, to check that other decoders read the same bytes:
+//! Writes a shielded bundle of each size to files (`*_8.bin` for the one with 8 actions), to check
+//! that other decoders read the same bytes:
 //! `cargo run --release --example wire_sample <dir>`
 use ff::Field;
 use pasta_curves::pallas;
@@ -30,22 +31,26 @@ fn main() {
     tree.checkpoint();
 
     let value = decay::decay_windowed(1_000_0000, 86_400);
-    let unauthorized = build(community, ledger.tree.root(), now,
-        vec![SpendInfo { fvk, note: NoteWithSeed { note, rseed },
-            position: u64::from(position) as u32, path: tree.witness(position).unwrap() }],
-        vec![OutputInfo::new(bob.address([1u8; 11]), value)], None, &mut rng).unwrap();
-    let sighash = unauthorized.sighash();
-    let sigs = unauthorized.real_spends().into_iter()
-        .map(|i| sign_spend(&alice.spend_authorizing_key(), unauthorized.alphas[i], &sighash, &mut rng))
-        .collect();
-    let bundle = unauthorized.authorize(&sighash, sigs, &mut rng).unwrap();
-    ledger.verify(&bundle, &bundle.sighash()).expect("valid");
+    // one output fits into 2 actions, three need 8
+    for (suffix, outputs) in [("", vec![value]), ("_8", vec![1_0000, 2_0000, value - 3_0000])] {
+        let outputs = outputs.into_iter().map(|v| OutputInfo::new(bob.address([1u8; 11]), v)).collect();
+        let unauthorized = build(community, ledger.tree.root(), now,
+            vec![SpendInfo { fvk, note: NoteWithSeed { note, rseed },
+                position: u64::from(position) as u32, path: tree.witness(position).unwrap() }],
+            outputs, None, &mut rng).unwrap();
+        let sighash = unauthorized.sighash();
+        let sigs = unauthorized.real_spends().into_iter()
+            .map(|i| sign_spend(&alice.spend_authorizing_key(), unauthorized.alphas[i], &sighash, &mut rng))
+            .collect();
+        let bundle = unauthorized.authorize(&sighash, sigs, &mut rng).unwrap();
+        ledger.verify(&bundle, &bundle.sighash()).expect("valid");
 
-    let (body, auth) = wire::encode(&bundle);
-    std::fs::write(format!("{dir}/shielded_bundle.bin"), &body).unwrap();
-    std::fs::write(format!("{dir}/shielded_authorization.bin"), &auth).unwrap();
-    std::fs::write(format!("{dir}/sighash.bin"), bundle.sighash()).unwrap();
+        let (body, auth) = wire::encode(&bundle);
+        std::fs::write(format!("{dir}/shielded_bundle{suffix}.bin"), &body).unwrap();
+        std::fs::write(format!("{dir}/shielded_authorization{suffix}.bin"), &auth).unwrap();
+        std::fs::write(format!("{dir}/sighash{suffix}.bin"), bundle.sighash()).unwrap();
+        println!("wrote {} + {} bytes to {dir}", body.len(), auth.len());
+    }
     use ff::PrimeField;
     std::fs::write(format!("{dir}/community.bin"), community.to_repr()).unwrap();
-    println!("wrote {} + {} bytes to {dir}", body.len(), auth.len());
 }

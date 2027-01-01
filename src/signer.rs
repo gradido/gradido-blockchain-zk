@@ -33,7 +33,7 @@ use prost::Message;
 use rand::{rngs::StdRng, CryptoRng, RngCore, SeedableRng};
 use reddsa::{orchard::SpendAuth, Signature};
 
-use crate::bundle::{body_sighash, ACTIONS};
+use crate::bundle::body_sighash;
 use crate::keys::{Address, SpendingKey};
 use crate::memo::{self, MEMO_LEN};
 use crate::note::{from_parts, NoteError, NoteKind, RandomSeed};
@@ -126,10 +126,10 @@ pub enum ReviewError {
 pub fn review(request: &SigningRequest, sk: &SpendingKey, community: Base) -> Result<Review, ReviewError> {
     let body = wire::parse_transfer_body(&request.body).map_err(ReviewError::Body)?;
     let (_, actions) = wire::decode_shielded(&body.shielded).map_err(ReviewError::Body)?;
-    if request.outputs.len() != ACTIONS {
+    if request.outputs.len() != actions.len() {
         return Err(ReviewError::WrongOutputCount(request.outputs.len()));
     }
-    if request.alphas.len() != ACTIONS {
+    if request.alphas.len() != actions.len() {
         return Err(ReviewError::WrongAlphaCount(request.alphas.len()));
     }
     let fvk = sk.full_viewing_key();

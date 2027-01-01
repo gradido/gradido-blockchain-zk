@@ -173,13 +173,14 @@ fn the_memo_is_checked_and_shown() {
     let review = signer::review(&request, &s.alice, community()).unwrap();
     assert_eq!(review.payments[0].memo, Some(text));
 
+    let i = request.outputs.iter().position(|o| o.memo.is_some()).unwrap();
     let mut other = request.clone();
-    other.outputs[0].memo.as_mut().unwrap().text = memo::pad(b"Miete").unwrap();
-    assert_eq!(signer::review(&other, &s.alice, community()), Err(ReviewError::MemoMismatch(0)));
+    other.outputs[i].memo.as_mut().unwrap().text = memo::pad(b"Miete").unwrap();
+    assert_eq!(signer::review(&other, &s.alice, community()), Err(ReviewError::MemoMismatch(i)));
 
     let mut missing = request;
-    missing.outputs[0].memo = None;
-    assert_eq!(signer::review(&missing, &s.alice, community()), Err(ReviewError::MemoMismatch(0)));
+    missing.outputs[i].memo = None;
+    assert_eq!(signer::review(&missing, &s.alice, community()), Err(ReviewError::MemoMismatch(i)));
 }
 
 /// The device signs only spends of its own key.
@@ -257,6 +258,33 @@ fn a_request_decodes_strictly() {
     trailing.extend_from_slice(&[0x78, 0x01]);
     assert_eq!(SigningRequest::decode(&trailing), Err(ReviewError::Request));
     assert_eq!(SigningRequest::decode(&bytes[..bytes.len() - 1]), Err(ReviewError::Request));
+}
+
+/// Three outputs need the large size; the device checks all 8 actions of it.
+#[test]
+fn a_transfer_with_eight_actions_is_reviewed_completely() {
+    let mut s = setup(12);
+    let mut outputs = pay_bob(&s, 300_0000);
+    outputs[1].value -= 50_0000;
+    outputs.push(OutputInfo::new(mallory(), 50_0000));
+    let (unauthorized, request) = build_request(&mut s, outputs);
+    assert_eq!(unauthorized.actions.len(), 8);
+    let request = SigningRequest::decode(&request.encode()).expect("decodes");
+    let (review, signatures) = signer::sign(&request, &s.alice, community(), &mut s.rng).expect("honest request");
+    assert_eq!((review.payments.len(), review.spends), (2, 1));
+    assert_eq!(review.change, s.spendable - 350_0000);
+
+    // openings or alphas for only the first two actions would hide the payment in the third
+    let mut hidden = request.clone();
+    hidden.outputs.truncate(2);
+    assert_eq!(signer::review(&hidden, &s.alice, community()), Err(ReviewError::WrongOutputCount(2)));
+    let mut hidden = request.clone();
+    hidden.alphas.truncate(2);
+    assert_eq!(signer::review(&hidden, &s.alice, community()), Err(ReviewError::WrongAlphaCount(2)));
+
+    let sighash = body_sighash(&request.body);
+    let bundle = unauthorized.authorize(&sighash, signatures, &mut s.rng).unwrap();
+    assert_eq!(s.ledger.apply(&bundle, &sighash), Ok(()));
 }
 
 /// Another account's device finds nothing it could vouch for: the outgoing ciphertexts are not

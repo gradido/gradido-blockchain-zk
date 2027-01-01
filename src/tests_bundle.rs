@@ -6,7 +6,7 @@ use group::Curve;
 use pasta_curves::pallas;
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::bundle::{build, sign_spend, BuildError, Bundle, Ledger, OutputInfo, SpendInfo, VerifyError};
+use crate::bundle::{build, proof_size, sign_spend, BuildError, Bundle, Ledger, OutputInfo, SpendInfo, VerifyError};
 use crate::decay;
 use crate::keys::{FullViewingKey, SpendingKey};
 use crate::note::{from_parts, NoteKind, RandomSeed};
@@ -58,33 +58,50 @@ impl WalletTree {
 
 /// A ledger in which `owner` already holds a note worth `value`, created `age` seconds ago.
 fn ledger_with_note(owner: &Wallet, value: u64, age: u64, rng: &mut StdRng) -> (Ledger, WalletTree, SpendInfo) {
+    let (ledger, wallet_tree, mut spends) = ledger_with_notes(owner, &[value], age, rng);
+    (ledger, wallet_tree, spends.remove(0))
+}
+
+/// The same with one note per value.
+fn ledger_with_notes(
+    owner: &Wallet,
+    values: &[u64],
+    age: u64,
+    rng: &mut StdRng,
+) -> (Ledger, WalletTree, Vec<SpendInfo>) {
     let community = Base::from(COMMUNITY);
-    let diversifier = [9u8; 11];
-    let rseed = RandomSeed::random(rng);
-    let note = from_parts(
-        community,
-        community,
-        value,
-        NOW - age,
-        NoteKind::Normal,
-        0,
-        &owner.fvk.address(diversifier),
-        Base::random(&mut *rng),
-        Base::zero(),
-        rseed,
-    )
-    .unwrap();
     let mut ledger = Ledger::new();
-    ledger.add_note(note.commitment()).unwrap();
     let mut wallet_tree = WalletTree::new();
-    let position = wallet_tree.follow(&[note.commitment()], &[0])[0];
-    let spend = SpendInfo {
-        fvk: owner.fvk,
-        note: NoteWithSeed { note, rseed },
-        position,
-        path: wallet_tree.tree.witness((position as u64).into()).unwrap(),
-    };
-    (ledger, wallet_tree, spend)
+    let mut notes = Vec::new();
+    for value in values {
+        let rseed = RandomSeed::random(rng);
+        let note = from_parts(
+            community,
+            community,
+            *value,
+            NOW - age,
+            NoteKind::Normal,
+            0,
+            &owner.fvk.address([9u8; 11]),
+            Base::random(&mut *rng),
+            Base::zero(),
+            rseed,
+        )
+        .unwrap();
+        ledger.add_note(note.commitment()).unwrap();
+        let position = wallet_tree.follow(&[note.commitment()], &[0])[0];
+        notes.push((position, NoteWithSeed { note, rseed }));
+    }
+    let spends = notes
+        .into_iter()
+        .map(|(position, note)| SpendInfo {
+            fvk: owner.fvk,
+            note,
+            position,
+            path: wallet_tree.tree.witness((position as u64).into()).unwrap(),
+        })
+        .collect();
+    (ledger, wallet_tree, spends)
 }
 
 /// Builds, lets the owner's device sign the real spends, and authorises.
@@ -268,7 +285,7 @@ fn a_valid_bundle_verifies() {
 fn the_proof_has_a_fixed_size() {
     let mut rng = StdRng::seed_from_u64(86);
     let (ledger, mut bundle, _) = valid_bundle(&mut rng);
-    assert_eq!(bundle.proof.len(), crate::bundle::PROOF_SIZE);
+    assert_eq!(Some(bundle.proof.len()), proof_size(2));
     bundle.proof.push(0);
     assert_eq!(ledger.verify(&bundle, &bundle.sighash()), Err(VerifyError::Proof));
 }
@@ -361,6 +378,218 @@ fn a_changed_ciphertext_invalidates_the_signatures() {
     // the node hashes what it received, so the signatures no longer match
     assert_ne!(bundle.sighash(), signed_over);
     assert!(ledger.verify(&bundle, &bundle.sighash()).is_err());
+}
+
+// ------------------------------------------------------------------------------ 8 actions
+
+/// Alice merges `values`, 10 days old, into one note. Same seed, same ledger.
+fn merge(values: &[u64], rng: &mut StdRng) -> (Ledger, WalletTree, Bundle, Wallet) {
+    let alice = Wallet::new(1);
+    let (ledger, tree, spends) = ledger_with_notes(&alice, values, 10 * DAY, rng);
+    let total = values.iter().map(|v| decay::decay_windowed(*v, 10 * DAY)).sum();
+    let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), total)];
+    let unauthorized =
+        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, Some(alice.fvk.ovk), rng).unwrap();
+    let bundle = sign_and_authorize(unauthorized, &alice, rng);
+    (ledger, tree, bundle, alice)
+}
+
+const SMALL_NOTES: [u64; 8] = [1_0000, 2_0000, 3_0000, 4_0000, 5_0000, 6_0000, 7_0000, 8_0001];
+
+#[test]
+fn eight_notes_merge_into_one_that_can_be_spent() {
+    let mut rng = StdRng::seed_from_u64(100);
+    let (mut ledger, mut tree, bundle, alice) = merge(&SMALL_NOTES, &mut rng);
+    assert_eq!((bundle.actions.len(), Some(bundle.proof.len())), (8, proof_size(8)));
+
+    // through the wire, as the node gets it
+    let (body, auth) = crate::wire::encode(&bundle);
+    let bundle = crate::wire::decode(&body, &auth, bundle.community, bundle.now).expect("decodes");
+    ledger.apply(&bundle, &bundle.sighash()).expect("valid merge");
+
+    let merged = find_notes(&bundle, &alice.fvk);
+    assert_eq!(merged.len(), 1);
+    let worth: u64 = SMALL_NOTES.iter().map(|v| decay::decay_windowed(*v, 10 * DAY)).sum();
+    assert_eq!(merged[0].1.note.value, worth);
+
+    let cms: Vec<Base> = bundle.actions.iter().map(|a| a.cm).collect();
+    let position = tree.follow(&cms, &[merged[0].0])[0];
+    let spend = SpendInfo {
+        fvk: alice.fvk,
+        note: merged[0].1,
+        position,
+        path: tree.tree.witness((position as u64).into()).unwrap(),
+    };
+    let to_bob = vec![OutputInfo::new(Wallet::new(2).fvk.address([1u8; 11]), worth)];
+    let payment =
+        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, vec![spend], to_bob, None, &mut rng).unwrap();
+    let payment = sign_and_authorize(payment, &alice, &mut rng);
+    assert_eq!(payment.actions.len(), 2, "a payment that fits takes the small size");
+    assert_eq!(ledger.apply(&payment, &payment.sighash()), Ok(()));
+}
+
+/// Two notes still fit into the small size, a third needs the large one; more than 8 is refused.
+#[test]
+fn build_takes_the_smallest_size_that_fits() {
+    let mut rng = StdRng::seed_from_u64(101);
+    assert_eq!(merge(&SMALL_NOTES[..2], &mut rng).2.actions.len(), 2);
+    let (ledger, _, three, alice) = merge(&SMALL_NOTES[..3], &mut rng);
+    assert_eq!(three.actions.len(), 8);
+    assert_eq!(ledger.verify(&three, &three.sighash()), Ok(()));
+
+    let (ledger, _, spends) = ledger_with_notes(&alice, &[1_0000; 9], 0, &mut rng);
+    let mut refused = |spends, outputs: usize| {
+        let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), 1_0000); outputs];
+        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).err()
+    };
+    assert_eq!(refused(spends, 9), Some(BuildError::TooManySpends));
+    assert_eq!(refused(vec![], 9), Some(BuildError::TooManyOutputs));
+}
+
+/// Real notes in front and dummies behind would tell payment, change and padding apart.
+#[test]
+fn spends_and_outputs_are_shuffled() {
+    let mut rng = StdRng::seed_from_u64(106);
+    let alice = Wallet::new(1);
+    let (ledger, _, spends) = ledger_with_notes(&alice, &[1_0000, 2_0000, 3_0000, 4_0000], 0, &mut rng);
+    let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), 2_5000); 4];
+    let unauthorized =
+        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).unwrap();
+    assert_ne!(unauthorized.real_spends(), [0, 1, 2, 3]);
+    let bundle = sign_and_authorize(unauthorized, &alice, &mut rng);
+    let found = find_notes(&bundle, &alice.fvk);
+    assert_eq!(found.len(), 4);
+    assert_ne!(found.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    assert_eq!(ledger.verify(&bundle, &bundle.sighash()), Ok(()));
+}
+
+/// 2 and 8 are the only sizes, in the decoder and in the verifier.
+#[test]
+fn other_action_counts_are_rejected() {
+    use crate::wire::{from_wire, to_wire, WireError};
+    let mut rng = StdRng::seed_from_u64(102);
+    let (ledger, _, bundle, _) = merge(&SMALL_NOTES, &mut rng);
+    for count in [0, 1, 3, 4, 5, 6, 7, 9, 16] {
+        let mut other = bundle.clone();
+        other.actions = bundle.actions.iter().cycle().take(count).cloned().collect();
+        other.spend_auth_sigs = bundle.spend_auth_sigs.iter().cycle().take(count).copied().collect();
+        // the length the proof of that many actions would have
+        other.proof.resize((7936 + 2528 * count).saturating_sub(2 * 2528), 0);
+        assert_eq!(ledger.verify(&other, &other.sighash()), Err(VerifyError::WrongActionCount), "{count}");
+        let (shielded, auth) = to_wire(&other);
+        assert_eq!(
+            from_wire(&shielded, &auth, other.community, other.now).unwrap_err(),
+            WireError::WrongActionCount(count)
+        );
+    }
+
+    // 8 actions with the signatures of 2
+    let mut few_sigs = bundle.clone();
+    few_sigs.spend_auth_sigs.truncate(2);
+    assert_eq!(ledger.verify(&few_sigs, &few_sigs.sighash()), Err(VerifyError::WrongActionCount));
+    let (shielded, auth) = to_wire(&few_sigs);
+    assert_eq!(
+        from_wire(&shielded, &auth, bundle.community, bundle.now).unwrap_err(),
+        WireError::WrongActionCount(2)
+    );
+}
+
+/// The proof of one size is no proof for the other, neither as it is nor cut or padded to the
+/// length the other size has.
+#[test]
+fn a_proof_of_the_other_size_is_rejected() {
+    use crate::wire::{from_wire, to_wire, WireError};
+    let mut rng = StdRng::seed_from_u64(103);
+    let (small_ledger, _, small, _) = merge(&SMALL_NOTES[..2], &mut rng);
+    let (large_ledger, _, large, _) = merge(&SMALL_NOTES, &mut rng);
+    for (ledger, bundle, foreign) in [(&small_ledger, &small, &large.proof), (&large_ledger, &large, &small.proof)] {
+        let mut swapped = bundle.clone();
+        swapped.proof = foreign.clone();
+        assert_eq!(ledger.verify(&swapped, &swapped.sighash()), Err(VerifyError::Proof));
+        let (shielded, auth) = to_wire(&swapped);
+        assert_eq!(
+            from_wire(&shielded, &auth, bundle.community, bundle.now).unwrap_err(),
+            WireError::WrongLength("proof")
+        );
+        swapped.proof.resize(bundle.proof.len(), 0);
+        assert_eq!(ledger.verify(&swapped, &swapped.sighash()), Err(VerifyError::Proof));
+    }
+}
+
+/// Every action is proven on its own: a note spent in two actions of one bundle gives a valid
+/// proof and valid signatures. Only the comparison of the nullifiers catches it, and it has to
+/// do so without the ledger, because the node verifies through the C ABI.
+#[test]
+fn a_note_spent_twice_within_a_bundle_is_rejected() {
+    let mut rng = StdRng::seed_from_u64(104);
+    let alice = Wallet::new(1);
+    let (ledger, _, mut spends) = ledger_with_notes(&alice, &SMALL_NOTES[..7], 10 * DAY, &mut rng);
+    spends.push(spends[2].clone());
+    let total = spends.iter().map(|s| decay::decay_windowed(s.note.note.value, 10 * DAY)).sum();
+    let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), total)];
+    let unauthorized =
+        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).unwrap();
+    let bundle = sign_and_authorize(unauthorized, &alice, &mut rng);
+    let distinct: std::collections::HashSet<_> = bundle.nullifiers().iter().map(|n| format!("{n:?}")).collect();
+    assert_eq!(distinct.len(), 7);
+    assert!(matches!(ledger.verify(&bundle, &bundle.sighash()), Err(VerifyError::DoubleSpend(_))));
+    assert_eq!(ffi_verify(&bundle, usize::MAX).0, crate::ffi::GRDZK_ERR_DOUBLE_SPEND);
+}
+
+/// Calls the C ABI with a buffer said to be `size` bytes (at most the real one) and returns the
+/// code, the number of actions and the whole buffer, which starts out as 0xaa.
+fn ffi_verify(bundle: &Bundle, size: usize) -> (i32, usize, Vec<u8>) {
+    use ff::PrimeField;
+    let (body, auth) = crate::wire::encode(bundle);
+    let mut effects = vec![0xaa; crate::ffi::GRDZK_BUNDLE_MAX_EFFECTS_SIZE + 64];
+    let mut actions = 99;
+    let rc = unsafe {
+        crate::ffi::grdzk_bundle_verify(
+            body.as_ptr(),
+            body.len(),
+            auth.as_ptr(),
+            auth.len(),
+            bundle.community.to_repr().as_ptr(),
+            bundle.now,
+            bundle.sighash().as_ptr(),
+            effects.as_mut_ptr(),
+            size.min(effects.len()),
+            &mut actions,
+        )
+    };
+    (rc, actions, effects)
+}
+
+/// The caller learns the number of actions, and nothing is written beyond the size it gave.
+#[test]
+fn the_c_abi_respects_the_callers_buffer() {
+    use crate::ffi::{GRDZK_BUNDLE_MAX_EFFECTS_SIZE, GRDZK_ERR_BUFFER_TOO_SMALL, GRDZK_OK};
+    use ff::PrimeField;
+    let mut rng = StdRng::seed_from_u64(105);
+    for count in [2usize, 8] {
+        let (_, _, bundle, _) = merge(&SMALL_NOTES[..count], &mut rng);
+        let needed = 32 + 64 * count;
+        for size in [needed, GRDZK_BUNDLE_MAX_EFFECTS_SIZE] {
+            let (rc, actions, effects) = ffi_verify(&bundle, size);
+            assert_eq!((rc, actions), (GRDZK_OK, count));
+            let mut expected = bundle.anchor.to_repr().to_vec();
+            for a in &bundle.actions {
+                expected.extend(a.nullifier.to_repr());
+                expected.extend(a.cm.to_repr());
+            }
+            assert_eq!(effects[..needed], expected);
+            assert!(effects[needed..].iter().all(|b| *b == 0xaa));
+        }
+        for size in [0, needed - 1] {
+            let (rc, actions, effects) = ffi_verify(&bundle, size);
+            assert_eq!((rc, actions), (GRDZK_ERR_BUFFER_TOO_SMALL, count));
+            assert!(effects.iter().all(|b| *b == 0xaa));
+        }
+        let mut broken = bundle.clone();
+        broken.proof[100] ^= 1;
+        let (rc, actions, effects) = ffi_verify(&broken, needed);
+        assert!(rc != GRDZK_OK && actions == 0 && effects.iter().all(|b| *b == 0xaa));
+    }
 }
 
 // ------------------------------------------------------------------------------ wire format

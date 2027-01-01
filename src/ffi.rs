@@ -185,6 +185,8 @@ pub const GRDZK_ERR_SPEND_AUTH: i32 = -12;
 pub const GRDZK_ERR_BINDING: i32 = -13;
 pub const GRDZK_ERR_BAD_ADDRESS: i32 = -14;
 pub const GRDZK_ERR_TREE_FULL: i32 = -15;
+pub const GRDZK_ERR_BUFFER_TOO_SMALL: i32 = -16;
+pub const GRDZK_ERR_DOUBLE_SPEND: i32 = -17;
 
 unsafe fn slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if ptr.is_null() || len > isize::MAX as usize {
@@ -209,10 +211,15 @@ pub extern "C" fn grdzk_bundle_init() -> i32 {
     }
 }
 
-/// Actions per bundle, and the size of what `grdzk_bundle_verify` writes to `out_effects`:
-/// the anchor root, then nullifier and note commitment of every action, 32 bytes each.
-pub const GRDZK_BUNDLE_ACTIONS: usize = bundle::ACTIONS;
-pub const GRDZK_BUNDLE_EFFECTS_SIZE: usize = 32 + 64 * GRDZK_BUNDLE_ACTIONS;
+/// Most actions a bundle can have, and the buffer that holds the effects of every bundle.
+pub const GRDZK_BUNDLE_MAX_ACTIONS: usize = bundle::MAX_ACTIONS;
+pub const GRDZK_BUNDLE_MAX_EFFECTS_SIZE: usize = effects_size(GRDZK_BUNDLE_MAX_ACTIONS);
+
+/// What `grdzk_bundle_verify` writes: the anchor root, then nullifier and note commitment of
+/// every action, 32 bytes each.
+const fn effects_size(actions: usize) -> usize {
+    32 + 64 * actions
+}
 
 /// Verify proof and signatures of a shielded transfer.
 ///
@@ -221,9 +228,12 @@ pub const GRDZK_BUNDLE_EFFECTS_SIZE: usize = 32 + 64 * GRDZK_BUNDLE_ACTIONS;
 /// element of the transaction's community, `now` its `created_at` in seconds, `sighash` the
 /// 32-byte hash the signatures cover.
 ///
-/// On success `out_effects` receives `GRDZK_BUNDLE_EFFECTS_SIZE` bytes:
-/// `anchor | nf_0 | cm_0 | nf_1 | cm_1`. The node checks anchor and nullifiers against its
-/// state and appends the commitments from there.
+/// On success `out_actions` receives the number of actions `n` and `out_effects` `32 + 64 * n`
+/// bytes: `anchor | nf_0 | cm_0 | ... | nf_(n-1) | cm_(n-1)`. The node checks anchor and
+/// nullifiers against its state and appends the commitments from there. `out_effects_size` is
+/// the size of the caller's buffer; if it is too small, nothing is verified or written to it,
+/// `out_actions` gets `n` and the result is `GRDZK_ERR_BUFFER_TOO_SMALL`. On any other error
+/// `out_actions` is 0.
 #[no_mangle]
 pub unsafe extern "C" fn grdzk_bundle_verify(
     shielded: *const u8,
@@ -234,7 +244,13 @@ pub unsafe extern "C" fn grdzk_bundle_verify(
     now: u64,
     sighash: *const u8,
     out_effects: *mut u8,
+    out_effects_size: usize,
+    out_actions: *mut usize,
 ) -> i32 {
+    if out_actions.is_null() {
+        return GRDZK_ERR_NULL_POINTER;
+    }
+    *out_actions = 0;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (Some(body), Some(auth), Some(community), Some(sighash), false) = (
             slice(shielded, shielded_len),
@@ -251,20 +267,27 @@ pub unsafe extern "C" fn grdzk_bundle_verify(
         let Ok(bundle) = wire::decode(body, auth, community, now) else {
             return GRDZK_ERR_WIRE;
         };
+        let actions = bundle.actions.len();
+        if out_effects_size < effects_size(actions) {
+            *out_actions = actions;
+            return GRDZK_ERR_BUFFER_TOO_SMALL;
+        }
         match bundle::verify_bundle_crypto(&bundle, &sighash) {
             Ok(()) => {
-                let mut effects = Vec::with_capacity(GRDZK_BUNDLE_EFFECTS_SIZE);
+                let mut effects = Vec::with_capacity(effects_size(actions));
                 effects.extend_from_slice(&bundle.anchor.to_repr());
                 for action in &bundle.actions {
                     effects.extend_from_slice(&action.nullifier.to_repr());
                     effects.extend_from_slice(&action.cm.to_repr());
                 }
-                std::ptr::copy_nonoverlapping(effects.as_ptr(), out_effects, GRDZK_BUNDLE_EFFECTS_SIZE);
+                std::ptr::copy_nonoverlapping(effects.as_ptr(), out_effects, effects.len());
+                *out_actions = actions;
                 GRDZK_OK
             }
             Err(bundle::VerifyError::Proof) => GRDZK_ERR_PROOF,
             Err(bundle::VerifyError::SpendAuth(_)) => GRDZK_ERR_SPEND_AUTH,
             Err(bundle::VerifyError::Binding) => GRDZK_ERR_BINDING,
+            Err(bundle::VerifyError::DoubleSpend(_)) => GRDZK_ERR_DOUBLE_SPEND,
             Err(_) => GRDZK_ERR_VERIFY_FAILED,
         }
     }));
