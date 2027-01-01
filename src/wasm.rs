@@ -10,7 +10,8 @@
 //! const addr = address(sk, diversifier, communityId);      // "gdd1..."
 //!
 //! const review = reviewSigningRequest(sk, communityId, requestBytes);
-//! // show review.payments and review.change, ask the owner
+//! // show review.payments and review.change, and review.coinCommunity whenever its bytes differ
+//! // from communityId (the coins come from another community), then ask the owner
 //! const { signatures } = signSigningRequest(sk, communityId, requestBytes);
 //! ```
 //!
