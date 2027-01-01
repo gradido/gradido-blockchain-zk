@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
     uint8_t *sighash = slurp(dir, "sighash.bin", &sighash_len);
     uint8_t *community = slurp(dir, "community.bin", &community_len);
     const uint64_t now = 1800000000ULL;
-    uint8_t effects[32 + 64 * 2]; /* exactly what a bundle with 2 actions needs */
+    uint8_t effects[48 + 64 * 2]; /* exactly what a bundle with 2 actions needs */
     size_t actions = 99;
 
     expect("bundle init", grdzk_bundle_init(), GRDZK_OK);
@@ -51,6 +51,9 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof effects; i++) zero_bytes += effects[i] == 0;
     printf("%-44s %4d %s\n", "effects written", (int)(sizeof effects - zero_bytes), zero_bytes < 16 ? "ok" : "FAILED");
     if (zero_bytes >= 16) failures++;
+
+    /* the sample moves coins of the community itself */
+    expect("origin of the coins", memcmp(effects + 32, community, 16), 0);
 
     /* a bundle with 8 actions: refused by the small buffer, which stays untouched, and accepted
      * by one that is large enough */

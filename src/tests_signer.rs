@@ -8,7 +8,7 @@ use crate::bundle::{body_sighash, build, Ledger, OutputInfo, SpendInfo, Unauthor
 use crate::decay;
 use crate::keys::SpendingKey;
 use crate::memo;
-use crate::note::{from_parts, NoteKind, RandomSeed};
+use crate::note::{from_parts, CommunityId, NoteKind, RandomSeed};
 use crate::note_encryption::NoteWithSeed;
 use crate::signer::{self, MemoOpening, ReviewError, SigningRequest};
 use crate::tree::CommitmentTree;
@@ -20,8 +20,8 @@ const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
 const VALUE: u64 = 1_000_0000;
 
-fn community() -> Base {
-    Base::from(7)
+fn community() -> CommunityId {
+    CommunityId([7; 16])
 }
 
 struct Setup {
@@ -34,11 +34,15 @@ struct Setup {
 
 /// Alice owns one note of 1000 GDD, 100 days old.
 fn setup(seed: u64) -> Setup {
+    setup_with_coin(seed, community())
+}
+
+fn setup_with_coin(seed: u64, coin_community: CommunityId) -> Setup {
     let mut rng = StdRng::seed_from_u64(seed);
     let alice = SpendingKey::from_bytes([1u8; 32]);
     let fvk = alice.full_viewing_key();
     let rseed = RandomSeed::random(&mut rng);
-    let note = from_parts(community(), community(), VALUE, NOW - 100 * DAY, NoteKind::Normal, 0,
+    let note = from_parts(community(), coin_community, VALUE, NOW - 100 * DAY, NoteKind::Normal, 0,
         &fvk.address([9u8; 11]), Base::random(&mut rng), Base::zero(), rseed).unwrap();
     let mut ledger = Ledger::new();
     ledger.add_note(note.commitment()).unwrap();
@@ -51,7 +55,7 @@ fn setup(seed: u64) -> Setup {
         position: u64::from(position) as u32,
         path: tree.witness(position).unwrap(),
     };
-    Setup { ledger, alice, spend, spendable: decay::decay_windowed(VALUE, 100 * DAY), rng }
+    Setup { ledger, alice, spend, spendable: decay::decay(VALUE, 100 * DAY), rng }
 }
 
 fn bob() -> crate::keys::Address {
@@ -66,7 +70,7 @@ fn mallory() -> crate::keys::Address {
 fn build_request(s: &mut Setup, outputs: Vec<OutputInfo>) -> (UnauthorizedBundle, SigningRequest) {
     let ovk = s.spend.fvk.ovk;
     let unauthorized =
-        build(community(), s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, Some(ovk), &mut s.rng).unwrap();
+        build(community(), s.spend.note.note.coin_community, s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, Some(ovk), &mut s.rng).unwrap();
     let body = wire::encode_transfer_body(NOW, 4, &unauthorized.shielded_bytes());
     let request = unauthorized.signing_request(body);
     (unauthorized, request)
@@ -89,6 +93,7 @@ fn the_device_shows_the_payment_and_its_signature_is_accepted() {
     let request = SigningRequest::decode(&request.encode()).expect("decodes");
     let (review, signatures) = signer::sign(&request, &s.alice, community(), &mut s.rng).expect("honest request");
     assert_eq!(review.created_at, NOW);
+    assert_eq!(review.coin_community, community());
     assert_eq!(review.payments.len(), 1);
     assert_eq!(review.payments[0].address, bob());
     assert_eq!(review.payments[0].value, 300_0000);
@@ -142,7 +147,7 @@ fn a_ciphertext_that_does_not_match_the_note_is_caught() {
     let outputs = pay_bob(&s, 300_0000);
     let ovk = s.spend.fvk.ovk;
     let mut unauthorized =
-        build(community(), s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, Some(ovk), &mut s.rng).unwrap();
+        build(community(), s.spend.note.note.coin_community, s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, Some(ovk), &mut s.rng).unwrap();
     unauthorized.actions[0].encrypted.enc_ciphertext[10] ^= 1;
     let body = wire::encode_transfer_body(NOW, 4, &unauthorized.shielded_bytes());
     let request = unauthorized.signing_request(body);
@@ -154,7 +159,7 @@ fn a_bundle_built_without_the_owners_ovk_is_refused() {
     let mut s = setup(5);
     let outputs = pay_bob(&s, 300_0000);
     let unauthorized =
-        build(community(), s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, None, &mut s.rng).unwrap();
+        build(community(), s.spend.note.note.coin_community, s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, None, &mut s.rng).unwrap();
     let body = wire::encode_transfer_body(NOW, 4, &unauthorized.shielded_bytes());
     let request = unauthorized.signing_request(body);
     assert!(matches!(signer::review(&request, &s.alice, community()), Err(ReviewError::CiphertextMismatch(_))));
@@ -281,6 +286,26 @@ fn a_transfer_with_eight_actions_is_reviewed_completely() {
     let mut hidden = request.clone();
     hidden.alphas.truncate(2);
     assert_eq!(signer::review(&hidden, &s.alice, community()), Err(ReviewError::WrongAlphaCount(2)));
+
+    let sighash = body_sighash(&request.body);
+    let bundle = unauthorized.authorize(&sighash, signatures, &mut s.rng).unwrap();
+    assert_eq!(s.ledger.apply(&bundle, &sighash), Ok(()));
+}
+
+/// The device shows where the coins come from, and the server cannot name another origin than the
+/// one in the notes.
+#[test]
+fn the_origin_of_the_coins_is_checked_and_shown() {
+    let foreign = CommunityId([8; 16]);
+    let mut s = setup_with_coin(13, foreign);
+    let outputs = pay_bob(&s, 300_0000);
+    let (unauthorized, request) = build_request(&mut s, outputs);
+    let (review, signatures) = signer::sign(&request, &s.alice, community(), &mut s.rng).expect("honest request");
+    assert_eq!(review.coin_community, foreign);
+
+    let relabelled = wire::encode_shielded(unauthorized.anchor, community(), &unauthorized.actions);
+    let lie = SigningRequest { body: wire::encode_transfer_body(NOW, 4, &relabelled), ..request.clone() };
+    assert!(matches!(signer::review(&lie, &s.alice, community()), Err(ReviewError::CommitmentMismatch(_))));
 
     let sighash = body_sighash(&request.body);
     let bundle = unauthorized.authorize(&sighash, signatures, &mut s.rng).unwrap();

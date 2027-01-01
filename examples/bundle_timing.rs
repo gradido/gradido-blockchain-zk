@@ -9,7 +9,7 @@ use rand::{rngs::StdRng, SeedableRng};
 
 use gradido_blockchain_zk::bundle::{build, setup, sign_spend, Ledger, OutputInfo, SpendInfo};
 use gradido_blockchain_zk::keys::SpendingKey;
-use gradido_blockchain_zk::note::{from_parts, NoteKind, RandomSeed};
+use gradido_blockchain_zk::note::{from_parts, CommunityId, NoteKind, RandomSeed};
 use gradido_blockchain_zk::note_encryption::NoteWithSeed;
 use gradido_blockchain_zk::tree::CommitmentTree;
 use gradido_blockchain_zk::{decay, wire};
@@ -24,7 +24,7 @@ fn peak_memory() -> String {
 
 fn main() {
     let mut rng = StdRng::seed_from_u64(1);
-    let community = pallas::Base::from(7);
+    let community = CommunityId([7; 16]);
     let now = 1_800_000_000u64;
     let age = 400 * 86_400;
     let alice = SpendingKey::from_bytes([1u8; 32]);
@@ -48,7 +48,7 @@ fn main() {
             (position, NoteWithSeed { note, rseed })
         })
         .collect();
-    let value = decay::decay_windowed(1_000_0000, age);
+    let value = decay::decay(1_000_0000, age);
     let spends = |count: usize| -> Vec<SpendInfo> {
         notes[..count].iter()
             .map(|(position, note)| SpendInfo { fvk, note: *note, position: u64::from(*position) as u32,
@@ -68,7 +68,7 @@ fn main() {
         let mut sizes = (0, 0, 0, 0);
         for _ in 0..3 {
             let t = Instant::now();
-            let unauthorized = build(community, ledger.tree.root(), now, spends.clone(), outputs.clone(),
+            let unauthorized = build(community, community, ledger.tree.root(), now, spends.clone(), outputs.clone(),
                 Some(fvk.ovk), &mut rng).unwrap();
             let sighash = unauthorized.sighash();
             let sigs = unauthorized.real_spends().into_iter()

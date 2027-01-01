@@ -31,27 +31,27 @@ use reddsa::{
 use crate::circuit::action_slice::{ActionSliceCircuit, K, MERKLE_DEPTH};
 use crate::decay;
 use crate::keys::{Address, FullViewingKey, SpendAuthorizingKey, SpendingKey};
-use crate::note::{from_parts, NoteError, NoteKind, RandomSeed};
+use crate::note::{from_parts, CommunityId, NoteError, NoteKind, RandomSeed};
 use crate::note_encryption::{encrypt, EncryptedNote, GradidoDomain, NoteWithSeed, FREE_MEMO_SIZE};
 use crate::signature;
 use crate::signer::{MemoOpening, OutputOpening, SigningRequest};
 use crate::tree::{AnchorHistory, CommitmentTree, DoubleSpend, NullifierSet};
 
 pub type Base = pallas::Base;
-/// The production circuit: exact decay with the windowed factor chain.
-pub type ActionCircuit = ActionSliceCircuit<true, true>;
+/// The production circuit. Its decay is `grdd_unit_calculate_decay` bit for bit, as the node computes it.
+pub type ActionCircuit = ActionSliceCircuit<true, false>;
 /// The only numbers of actions a bundle may have, smallest first.
 pub const ACTION_SIZES: [usize; 2] = [2, 8];
 pub const MAX_ACTIONS: usize = ACTION_SIZES[ACTION_SIZES.len() - 1];
 /// Version of the circuit, so a verifying key can be picked (proto field `circuit_version`).
-pub const CIRCUIT_VERSION: u32 = 2;
+pub const CIRCUIT_VERSION: u32 = 3;
 /// Exact size of the proof for a number of actions, `None` for a number that is not allowed.
 /// halo2 does not check that the transcript is used up, so without this bound trailing bytes
 /// would verify and the same bundle would exist in more than one encoding.
 pub const fn proof_size(actions: usize) -> Option<usize> {
     match actions {
-        2 => Some(7936),
-        8 => Some(23104),
+        2 => Some(7904),
+        8 => Some(23072),
         _ => None,
     }
 }
@@ -136,7 +136,9 @@ pub struct Action {
 pub struct UnauthorizedBundle {
     pub anchor: Base,
     pub now: u64,
-    pub community: Base,
+    pub community: CommunityId,
+    /// home community of the coins moved; all notes of the bundle carry it, dummies included
+    pub coin_community: CommunityId,
     pub actions: Vec<Action>,
     pub proof: Vec<u8>,
     /// rerandomisers; the device needs the one of its spend to sign
@@ -153,7 +155,9 @@ pub struct UnauthorizedBundle {
 pub struct Bundle {
     pub anchor: Base,
     pub now: u64,
-    pub community: Base,
+    pub community: CommunityId,
+    /// home community of the coins moved; all notes of the bundle carry it, dummies included
+    pub coin_community: CommunityId,
     pub actions: Vec<Action>,
     pub proof: Vec<u8>,
     pub spend_auth_sigs: Vec<Signature<SpendAuth>>,
@@ -171,6 +175,8 @@ pub enum BuildError {
     NoteFromTheFuture,
     /// the spent note belongs to another community
     WrongCommunity,
+    /// the spent note is a coin of another origin than the transfer; one transfer per origin
+    WrongCoinCommunity,
     /// the output cannot be written as a note (value, time or expiry out of range)
     InvalidNote(NoteError),
     /// the memo opening of an output does not give its `memo_cm`
@@ -201,7 +207,7 @@ pub enum VerifyError {
 /// What a spend is worth at `now`.
 pub fn spendable_value(note: &NoteWithSeed, now: u64) -> Option<u64> {
     let age = now.checked_sub(note.note.t_note)?;
-    Some(decay::decay_windowed(note.note.value, age))
+    Some(decay::decay(note.note.value, age))
 }
 
 fn random_base(rng: &mut impl RngCore) -> Base {
@@ -211,7 +217,12 @@ fn random_base(rng: &mut impl RngCore) -> Base {
 }
 
 /// A spend of value 0 with a throwaway key, for padding.
-fn dummy_spend(community: Base, now: u64, rng: &mut (impl RngCore + CryptoRng)) -> (SpendInfo, SpendAuthorizingKey) {
+fn dummy_spend(
+    community: CommunityId,
+    coin_community: CommunityId,
+    now: u64,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> (SpendInfo, SpendAuthorizingKey) {
     let sk = SpendingKey::random(rng);
     let fvk = sk.full_viewing_key();
     let mut diversifier = [0u8; 11];
@@ -219,7 +230,7 @@ fn dummy_spend(community: Base, now: u64, rng: &mut (impl RngCore + CryptoRng)) 
     let rseed = RandomSeed::random(rng);
     let note = from_parts(
         community,
-        community,
+        coin_community,
         0,
         now,
         NoteKind::Normal,
@@ -251,8 +262,13 @@ fn dummy_output(rng: &mut (impl RngCore + CryptoRng)) -> OutputInfo {
 /// Builds and proves a bundle of the smallest size that fits. `ovk` lets the sender recover its
 /// outputs later. Spends and outputs end up in random order, so their position does not show
 /// which are dummies, the payment or the change; callers must not rely on the order they gave.
+///
+/// `community` is where the transfer happens, `coin_community` where its coins come from. They
+/// keep that origin: every spent note must have it, every created one gets it.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
-    community: Base,
+    community: CommunityId,
+    coin_community: CommunityId,
     anchor: Base,
     now: u64,
     spends: Vec<SpendInfo>,
@@ -273,8 +289,11 @@ pub fn build(
     }
     let mut spent = 0u64;
     for s in &spends {
-        if s.note.note.community != community || s.note.note.coin_community != community {
+        if s.note.note.community != community {
             return Err(BuildError::WrongCommunity);
+        }
+        if s.note.note.coin_community != coin_community {
+            return Err(BuildError::WrongCoinCommunity);
         }
         let worth = spendable_value(&s.note, now).ok_or(BuildError::NoteFromTheFuture)?;
         spent = spent.checked_add(worth).ok_or(BuildError::Overflow)?;
@@ -298,7 +317,7 @@ pub fn build(
     let mut spends: Vec<(SpendInfo, Option<SpendAuthorizingKey>)> =
         spends.into_iter().map(|s| (s, None)).collect();
     while spends.len() < size {
-        let (spend, ask) = dummy_spend(community, now, rng);
+        let (spend, ask) = dummy_spend(community, coin_community, now, rng);
         spends.push((spend, Some(ask)));
     }
     let mut outputs = outputs;
@@ -325,7 +344,7 @@ pub fn build(
         let out_rseed = RandomSeed::random(rng);
         let new = from_parts(
             community,
-            community,
+            coin_community,
             output.value,
             now,
             output.kind,
@@ -345,9 +364,9 @@ pub fn build(
 
         circuits.push(ActionCircuit::new(&old, &spend.fvk, spend.position, spend.path, &new, rcv, alpha));
         let cm = new.commitment();
-        instances.push(ActionCircuit::instance(community, anchor, nf, rk, cm, cv_net, now));
+        instances.push(ActionCircuit::instance(community, coin_community, anchor, nf, rk, cm, cv_net, now));
 
-        let domain = GradidoDomain { community, coin_community: community, rho: nf };
+        let domain = GradidoDomain { community, coin_community, rho: nf };
         let encrypted = encrypt(
             domain,
             &NoteWithSeed { note: new, rseed: out_rseed },
@@ -383,6 +402,7 @@ pub fn build(
         anchor,
         now,
         community,
+        coin_community,
         actions,
         proof: transcript.finalize(),
         alphas,
@@ -393,10 +413,16 @@ pub fn build(
 }
 
 /// Public inputs of every action, in proof order.
-fn instances(community: Base, anchor: Base, now: u64, actions: &[Action]) -> Vec<Vec<Base>> {
+fn instances(
+    community: CommunityId,
+    coin_community: CommunityId,
+    anchor: Base,
+    now: u64,
+    actions: &[Action],
+) -> Vec<Vec<Base>> {
     actions
         .iter()
-        .map(|a| ActionCircuit::instance(community, anchor, a.nullifier, a.rk, a.cm, a.cv_net, now))
+        .map(|a| ActionCircuit::instance(community, coin_community, anchor, a.nullifier, a.rk, a.cm, a.cv_net, now))
         .collect()
 }
 
@@ -415,18 +441,26 @@ pub fn body_sighash(body_bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// A canonical hash over the effecting data of a bundle: anchor, time, community and actions.
+/// A canonical hash over the effecting data of a bundle: anchor, time, community, origin of the
+/// coins and actions.
 /// Proof and signatures are not covered, as in Orchard — the proof only attests to public inputs
 /// that are covered. In a transaction the sighash is the hash of `body_bytes` instead; this is
 /// the standalone equivalent.
-pub fn sighash(anchor: Base, now: u64, community: Base, actions: &[Action]) -> [u8; 32] {
+pub fn sighash(
+    anchor: Base,
+    now: u64,
+    community: CommunityId,
+    coin_community: CommunityId,
+    actions: &[Action],
+) -> [u8; 32] {
     let mut state = blake2b_simd::Params::new()
         .hash_length(32)
         .personal(SIGHASH_PERSONALIZATION)
         .to_state();
     state.update(&anchor.to_repr());
     state.update(&now.to_le_bytes());
-    state.update(&community.to_repr());
+    state.update(&community.0);
+    state.update(&coin_community.0);
     state.update(&CIRCUIT_VERSION.to_le_bytes());
     for a in actions {
         state.update(&a.cv_net.to_bytes());
@@ -444,12 +478,12 @@ pub fn sighash(anchor: Base, now: u64, community: Base, actions: &[Action]) -> [
 
 impl UnauthorizedBundle {
     pub fn sighash(&self) -> [u8; 32] {
-        sighash(self.anchor, self.now, self.community, &self.actions)
+        sighash(self.anchor, self.now, self.community, self.coin_community, &self.actions)
     }
 
     /// The serialised `ShieldedBundle` for the transaction body.
     pub fn shielded_bytes(&self) -> Vec<u8> {
-        crate::wire::encode_shielded(self.anchor, &self.actions)
+        crate::wire::encode_shielded(self.anchor, self.coin_community, &self.actions)
     }
 
     /// What the signing device needs (`crate::signer`): the body the bundle was put into, the
@@ -505,6 +539,7 @@ impl UnauthorizedBundle {
             anchor: self.anchor,
             now: self.now,
             community: self.community,
+            coin_community: self.coin_community,
             actions: self.actions,
             proof: self.proof,
             spend_auth_sigs,
@@ -600,7 +635,7 @@ impl Ledger {
 impl Bundle {
     /// The standalone sighash, when there is no transaction body around the bundle.
     pub fn sighash(&self) -> [u8; 32] {
-        sighash(self.anchor, self.now, self.community, &self.actions)
+        sighash(self.anchor, self.now, self.community, self.coin_community, &self.actions)
     }
 
     pub fn nullifiers(&self) -> Vec<Base> {
@@ -637,7 +672,7 @@ pub fn verify_bundle_crypto(bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), V
     }
 
     let s = setup();
-    let instances = instances(bundle.community, bundle.anchor, bundle.now, &bundle.actions);
+    let instances = instances(bundle.community, bundle.coin_community, bundle.anchor, bundle.now, &bundle.actions);
     let instance_refs: Vec<Vec<&[Base]>> = instances.iter().map(|i| vec![i.as_slice()]).collect();
     let instance_refs: Vec<&[&[Base]]> = instance_refs.iter().map(|v| v.as_slice()).collect();
     let mut transcript = Blake2bRead::<_, vesta::Affine, Challenge255<_>>::init(&bundle.proof[..]);

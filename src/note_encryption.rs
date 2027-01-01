@@ -33,7 +33,7 @@ use zcash_note_encryption::{
 use pasta_curves::arithmetic::CurveAffine;
 
 use crate::keys::{diversify_hash, Address, Diversifier};
-use crate::note::{Note, NoteKind, RandomSeed};
+use crate::note::{CommunityId, Note, NoteKind, RandomSeed};
 
 pub type Base = pallas::Base;
 pub const PLAINTEXT_VERSION: u8 = 0x01;
@@ -47,8 +47,8 @@ pub const FREE_MEMO_SIZE: usize = 512 - NOTE_TAIL_SIZE;
 /// Everything a note needs that the transaction already fixes, so it is not encrypted.
 #[derive(Clone, Copy, Debug)]
 pub struct GradidoDomain {
-    pub community: Base,
-    pub coin_community: Base,
+    pub community: CommunityId,
+    pub coin_community: CommunityId,
     /// nullifier of the spent note, which is the `rho` of the created one
     pub rho: Base,
 }
@@ -368,8 +368,8 @@ mod tests {
         let address = recipient.address([7u8; 11]);
 
         let domain = GradidoDomain {
-            community: Base::from(42),
-            coin_community: Base::from(42),
+            community: CommunityId([42; 16]),
+            coin_community: CommunityId([42; 16]),
             rho: Base::from(999),
         };
         let rseed = RandomSeed::random(&mut rng);
@@ -447,6 +447,15 @@ mod tests {
         let s = setup();
         let other = SpendingKey::from_bytes([4u8; 32]).full_viewing_key();
         assert!(recover(&s.domain, &other.ovk, s.cv, &s.output).is_none());
+    }
+
+    /// The origin comes from the transaction too, so a note cannot be read as another coin.
+    #[test]
+    fn a_note_of_another_origin_is_rejected() {
+        let s = setup();
+        let other_domain = GradidoDomain { coin_community: CommunityId([43; 16]), ..s.domain };
+        assert!(decrypt(&other_domain, s.recipient_ivk, &s.output).is_none());
+        assert!(recover(&other_domain, &s.sender_ovk, s.cv, &s.output).is_none());
     }
 
     /// `rho` comes from the transaction. Pairing a ciphertext with another action rebuilds a

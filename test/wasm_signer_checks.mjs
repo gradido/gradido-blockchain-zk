@@ -22,7 +22,6 @@ function throws(fn, pattern, what) {
 
 export async function runChecks(zk, io) {
   const sk = await io.read("spending_key.bin");
-  const community = await io.read("community.bin");
   const communityId = await io.read("community_id.bin");
   const request = await io.read("request.bin");
   let checks = 0;
@@ -51,7 +50,7 @@ export async function runChecks(zk, io) {
   });
 
   await check("the review shows Bob, the amount, the memo and the change", async () => {
-    const review = zk.reviewSigningRequest(sk, community, communityId, request);
+    const review = zk.reviewSigningRequest(sk, communityId, request);
     assert(review.payments.length === 1, "one payment");
     const payment = review.payments[0];
     assert(payment.address === (await io.text("bob_address.txt")), "recipient");
@@ -60,24 +59,25 @@ export async function runChecks(zk, io) {
     assert(new TextDecoder().decode(payment.memo) === "Danke fuer die Gartenarbeit", "memo");
     assert(review.change === BigInt(await io.text("change.txt")), "change");
     assert(review.spends === 1, "spends");
+    assert(equalBytes(review.coinCommunity, communityId), "origin of the coins");
     assert(equalBytes(review.sighash, await io.read("sighash.bin")), "sighash");
   });
 
   await check("a request that pays someone else than it claims is refused", async () => {
     const evil = await io.read("evil_request.bin");
-    throws(() => zk.reviewSigningRequest(sk, community, communityId, evil), /CommitmentMismatch/, "review");
-    throws(() => zk.signSigningRequest(sk, community, communityId, evil), /CommitmentMismatch/, "sign");
+    throws(() => zk.reviewSigningRequest(sk, communityId, evil), /CommitmentMismatch/, "review");
+    throws(() => zk.signSigningRequest(sk, communityId, evil), /CommitmentMismatch/, "sign");
   });
 
   await check("broken input is refused with a reason", () => {
-    throws(() => zk.reviewSigningRequest(sk.slice(1), community, communityId, request), /spending key must be 32 bytes/, "short key");
-    throws(() => zk.reviewSigningRequest(sk, community, communityId, request.slice(1)), /Request/, "cut request");
-    throws(() => zk.signSigningRequest(zk.generateSpendingKey(), community, communityId, request), /Mismatch|Spend/, "foreign key");
+    throws(() => zk.reviewSigningRequest(sk.slice(1), communityId, request), /spending key must be 32 bytes/, "short key");
+    throws(() => zk.reviewSigningRequest(sk, communityId, request.slice(1)), /Request/, "cut request");
+    throws(() => zk.signSigningRequest(zk.generateSpendingKey(), communityId, request), /Mismatch|Spend/, "foreign key");
   });
 
   let signatures;
   await check("signing returns one 64-byte signature per own spend", () => {
-    const signed = zk.signSigningRequest(sk, community, communityId, request);
+    const signed = zk.signSigningRequest(sk, communityId, request);
     assert(signed.review.payments[0].value === 3000000n, "review with the signatures");
     assert(signed.signatures.length === 1 && signed.signatures[0].length === 64, "one signature");
     signatures = new Uint8Array(signed.signatures.flatMap((s) => [...s]));
