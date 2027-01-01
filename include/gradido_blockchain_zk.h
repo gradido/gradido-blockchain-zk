@@ -94,10 +94,13 @@ void grdzk_buffer_free(grdzk_buffer* buf);
 #define GRDZK_ERR_BINDING       -13  /*!< binding signature invalid: values do not balance */
 #define GRDZK_ERR_BAD_ADDRESS   -14  /*!< not a valid 43-byte raw address */
 #define GRDZK_ERR_TREE_FULL     -15
+#define GRDZK_ERR_BUFFER_TOO_SMALL -16 /*!< out_effects_size too small for this bundle */
+#define GRDZK_ERR_DOUBLE_SPEND  -17  /*!< the bundle spends the same note twice */
 
-/*! Actions per bundle, and the size of the effects grdzk_bundle_verify returns. */
-#define GRDZK_BUNDLE_ACTIONS      2
-#define GRDZK_BUNDLE_EFFECTS_SIZE (32 + 64 * GRDZK_BUNDLE_ACTIONS)
+/*! A bundle has 2 or 8 actions. A buffer of GRDZK_BUNDLE_MAX_EFFECTS_SIZE holds the effects of
+ *  either. */
+#define GRDZK_BUNDLE_MAX_ACTIONS      8
+#define GRDZK_BUNDLE_MAX_EFFECTS_SIZE (32 + 64 * GRDZK_BUNDLE_MAX_ACTIONS)
 
 /*! Build the keys of the shielded transfer circuit up front (about a second). */
 int32_t grdzk_bundle_init(void);
@@ -107,14 +110,21 @@ int32_t grdzk_bundle_init(void);
  *  The encodings must be canonical (as the Rust encoder writes them); pass the bytes exactly as
  *  they appear in the transaction, do not re-encode them.
  *
+ *  Checks that no note is spent twice within the bundle; whether a nullifier was spent by an
+ *  earlier transaction is for the node to check.
+ *
  *  \param shielded       serialised ShieldedBundle (inside the transaction body)
  *  \param authorization  serialised ShieldedAuthorization (next to the body)
  *  \param community      32 bytes, field element of the transaction's community
  *  \param now            TransactionBody.created_at in seconds
  *  \param sighash        32 bytes the signatures cover, grdzk_body_sighash(body_bytes)
- *  \param out_effects    GRDZK_BUNDLE_EFFECTS_SIZE bytes, written on success:
- *                        anchor root | nullifier 0 | cm 0 | nullifier 1 | cm 1
- *  \return GRDZK_OK or GRDZK_ERR_WIRE / _PROOF / _SPEND_AUTH / _BINDING / another code */
+ *  \param out_effects    written on success, 32 + 64 * n bytes for n actions:
+ *                        anchor root | nullifier 0 | cm 0 | ... | nullifier n-1 | cm n-1
+ *  \param out_effects_size  size of the out_effects buffer in bytes; never written beyond
+ *  \param out_actions    receives n on success and with GRDZK_ERR_BUFFER_TOO_SMALL (then
+ *                        nothing was verified and out_effects is untouched), otherwise 0
+ *  \return GRDZK_OK or GRDZK_ERR_WIRE / _PROOF / _SPEND_AUTH / _BINDING / _DOUBLE_SPEND /
+ *          _BUFFER_TOO_SMALL / another code */
 int32_t grdzk_bundle_verify(
     const uint8_t* shielded,
     size_t         shielded_len,
@@ -123,7 +133,9 @@ int32_t grdzk_bundle_verify(
     const uint8_t* community,
     uint64_t       now,
     const uint8_t* sighash,
-    uint8_t*       out_effects
+    uint8_t*       out_effects,
+    size_t         out_effects_size,
+    size_t*        out_actions
 );
 
 /*! The sighash of a transaction: BLAKE2b-256 (personalisation "Gradido_BodySigh") over

@@ -73,7 +73,8 @@ On this machine (Ryzen 7 5700G, release build, 16 threads):
 | | |
 |---|---|
 | one action, windowed decay | k = 11, 2034 / 2048 rows, prove ~400 ms, verify ~5 ms, proof 5408 B |
-| transfer with 2 actions | build and prove ~700 ms, decode and verify 7 ms, 9.9 KB on the wire |
+| transfer with 2 actions | build and prove ~750 ms, decode and verify 8 ms, 9.9 KB on the wire |
+| transfer with 8 actions | build and prove ~2.8 s, decode and verify 21 ms, 30.4 KB on the wire |
 | keygen | ~1 s once per process (the fixed base tables are constants) |
 
 Details in the sections below. The skeleton circuit (`examples/timing.rs`) proved in ~130 ms
@@ -177,10 +178,11 @@ slightly under the exact `value * 2^(-duration/year)`; the windowed one is margi
 
 ## A shielded transfer (`bundle.rs`, `wire.rs`)
 
-A bundle has `ACTIONS = 2` actions, each spending one note and creating one; what is missing
-is filled with dummy notes of value 0, so every transfer looks the same from outside. All
-actions share one proof. Each action publishes `cv_net = [decayed(v_old) - v_new] V + [rcv] R`,
-and the binding signature under the sum of all `rcv` shows that they add up to zero — the
+A bundle has 2 actions (payments) or 8 (merging many small notes), each spending one note and
+creating one; `build` takes the smallest size that fits. What is missing is filled with dummy
+notes of value 0, and both sides are shuffled, so from outside only the size shows. No other number of actions is accepted,
+and each size has one exact proof size (`proof_size`). All actions share one proof. Each action
+publishes `cv_net = [decayed(v_old) - v_new] V + [rcv] R`, and the binding signature under the sum of all `rcv` shows that they add up to zero — the
 values balance across actions without any amount becoming visible.
 
 The API follows the custody split of E5:
@@ -196,15 +198,20 @@ node    Ledger::apply  anchor known, nullifiers fresh, proof and signatures vali
 cargo run --release --example bundle_timing
 ```
 
-| | |
-|---|---|
-| keygen | 0.97 s, once per process |
-| build and prove, 2 actions | 672 ms (16 threads) |
-| decode and verify | 7 ms |
-| wire size | 1714 B `ShieldedBundle` + 8137 B `ShieldedAuthorization` = 9.9 KB |
+Ryzen 7 5700G, desktop in normal use, median of 3:
 
-The proof for two actions is 7936 bytes. The design estimate in `privacy_todo.md` of about
-5 KB per transaction assumed one action.
+| | 2 actions | 8 actions |
+|---|---|---|
+| build and prove, 16 threads | 0.76 s | 2.76 s |
+| build and prove, 4 threads | 1.13 s | 3.94 s |
+| build and prove, 1 thread | 3.61 s | 12.09 s |
+| decode and verify, 16 / 4 / 1 threads | 8 / 12 / 35 ms | 21 / 22 / 67 ms |
+| proof | 7936 B | 23104 B |
+| `ShieldedBundle` + `ShieldedAuthorization` | 1714 + 8137 B = 9.9 KB | 6742 + 23702 B = 30.4 KB |
+| peak memory of the process | 116 MB | 254 MB |
+
+Keygen takes 1.0 / 1.3 / 2.6 s with 16 / 4 / 1 threads, once per process; both sizes share the keys.
+The design estimate in `privacy_todo.md` of about 5 KB per transaction assumed one action.
 
 `tests_bundle.rs` walks through it: Alice pays Bob with change, Bob's wallet follows the tree
 and spends his note to Carol 30 days later; a public creation is committed by the node through
@@ -212,9 +219,9 @@ the C ABI and spent by its owner. And the ways it must fail: double spend, unkno
 unbalanced outputs, a swapped commitment or ciphertext, a spend signed by someone else, a
 bundle decoded with another `created_at`.
 
-**The wire bytes are checked against the C side:** `examples/wire_sample.rs` writes a bundle,
-and the pbtools code generated from `shielded.proto` decodes all of it with the expected field
-sizes. `test/bundle_smoke.c` runs the C ABI against those files:
+**The wire bytes are checked against the C side:** `examples/wire_sample.rs` writes a bundle
+of each size. The pbtools code generated from `shielded.proto` decodes all of the one with 2
+actions with the expected field sizes (not tried yet with 8). `test/bundle_smoke.c` runs the C ABI against those files:
 
 ```sh
 cargo run --release --example wire_sample /tmp/sample
@@ -385,7 +392,7 @@ proves and the device only signs 32 bytes.
 
 ```sh
 cargo build --release      # produces target/release/libgradido_blockchain_zk.{a,so}
-cargo test --release       # 105 tests, about 15 s; debug builds are much slower
+cargo test --release       # 113 tests, about half a minute; debug builds are much slower
 cargo test --release -- --ignored   # all 4252 unit.c vectors through both chains
 cargo run --release --example timing
 ```
@@ -414,10 +421,13 @@ That is the skeleton. For the node the ABI has what a shielded transfer needs:
 grdzk_bundle_init();                /* keygen, ~1 s */
 
 /* sighash = hash of body_bytes, community = 32 byte field element, now = created_at */
-uint8_t effects[GRDZK_BUNDLE_EFFECTS_SIZE];   /* anchor | nf_0 | cm_0 | nf_1 | cm_1 */
+uint8_t effects[GRDZK_BUNDLE_MAX_EFFECTS_SIZE];   /* anchor | nf_0 | cm_0 | nf_1 | cm_1 | ... */
+size_t actions;                                   /* 2 or 8: that many nf/cm pairs are valid */
 int32_t rc = grdzk_bundle_verify(shielded, shielded_len, auth, auth_len,
-                                 community, created_at, sighash, effects);
-/* GRDZK_OK, or GRDZK_ERR_WIRE / _PROOF / _SPEND_AUTH / _BINDING */
+                                 community, created_at, sighash,
+                                 effects, sizeof effects, &actions);
+/* GRDZK_OK, or GRDZK_ERR_WIRE / _PROOF / _SPEND_AUTH / _BINDING / _DOUBLE_SPEND /
+   _BUFFER_TOO_SMALL (nothing verified or written, `actions` says what is needed) */
 
 GrdzkTree *tree = grdzk_tree_new();
 grdzk_tree_size(tree, &position);         /* position of the next note */
@@ -431,9 +441,9 @@ grdzk_creation_commitment(community, amount, created_at, expiry, address43,
                           position, rseed, memo_cm, cm);
 ```
 
-`grdzk_bundle_verify` checks the proof and both signatures. Whether the anchor is known and the
-nullifiers are fresh is the node's state and therefore its job (`Ledger::verify` in Rust shows
-the order). The node takes anchor, nullifiers and commitments from `effects`, not from its own
+`grdzk_bundle_verify` checks the proof, the signatures and that no note is spent twice within the
+bundle. Whether the anchor is known and the nullifiers are fresh is the node's state and therefore
+its job (`Ledger::verify` in Rust shows the order). The node takes anchor, nullifiers and commitments from `effects`, not from its own
 protobuf parser: only the canonical encoding is accepted, but reading the proven values back is
 the simpler guarantee.
 

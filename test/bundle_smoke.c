@@ -40,30 +40,53 @@ int main(int argc, char **argv) {
     uint8_t *sighash = slurp(dir, "sighash.bin", &sighash_len);
     uint8_t *community = slurp(dir, "community.bin", &community_len);
     const uint64_t now = 1800000000ULL;
-    uint8_t effects[GRDZK_BUNDLE_EFFECTS_SIZE];
+    uint8_t effects[32 + 64 * 2]; /* exactly what a bundle with 2 actions needs */
+    size_t actions = 99;
 
     expect("bundle init", grdzk_bundle_init(), GRDZK_OK);
     memset(effects, 0, sizeof effects);
-    expect("valid bundle", grdzk_bundle_verify(body, body_len, auth, auth_len, community, now, sighash, effects), GRDZK_OK);
+    expect("valid bundle", grdzk_bundle_verify(body, body_len, auth, auth_len, community, now, sighash, effects, sizeof effects, &actions), GRDZK_OK);
+    expect("2 actions", (int32_t)actions, 2);
     size_t zero_bytes = 0;
     for (size_t i = 0; i < sizeof effects; i++) zero_bytes += effects[i] == 0;
     printf("%-44s %4d %s\n", "effects written", (int)(sizeof effects - zero_bytes), zero_bytes < 16 ? "ok" : "FAILED");
     if (zero_bytes >= 16) failures++;
 
+    /* a bundle with 8 actions: refused by the small buffer, which stays untouched, and accepted
+     * by one that is large enough */
+    size_t body8_len, auth8_len, sighash8_len;
+    uint8_t *body8 = slurp(dir, "shielded_bundle_8.bin", &body8_len);
+    uint8_t *auth8 = slurp(dir, "shielded_authorization_8.bin", &auth8_len);
+    uint8_t *sighash8 = slurp(dir, "sighash_8.bin", &sighash8_len);
+    uint8_t guarded[GRDZK_BUNDLE_MAX_EFFECTS_SIZE + 32], untouched[sizeof guarded];
+    memset(guarded, 0xaa, sizeof guarded);
+    memset(untouched, 0xaa, sizeof untouched);
+    expect("8 actions, buffer for 2", grdzk_bundle_verify(body8, body8_len, auth8, auth8_len, community, now, sighash8,
+           guarded, sizeof effects, &actions), GRDZK_ERR_BUFFER_TOO_SMALL);
+    expect("the needed number of actions is reported", (int32_t)actions, 8);
+    expect("the small buffer is untouched", memcmp(guarded, untouched, sizeof guarded), 0);
+    expect("8 actions", grdzk_bundle_verify(body8, body8_len, auth8, auth8_len, community, now, sighash8,
+           guarded, GRDZK_BUNDLE_MAX_EFFECTS_SIZE, &actions), GRDZK_OK);
+    expect("8 actions reported", (int32_t)actions, 8);
+    expect("nothing behind the effects", memcmp(guarded + GRDZK_BUNDLE_MAX_EFFECTS_SIZE, untouched, 32), 0);
+    expect("null out_actions", grdzk_bundle_verify(body8, body8_len, auth8, auth8_len, community, now, sighash8,
+           guarded, sizeof guarded, NULL), GRDZK_ERR_NULL_POINTER);
+
     /* signatures cover the sighash */
     uint8_t other_sighash[32];
     memcpy(other_sighash, sighash, 32);
     other_sighash[0] ^= 1;
-    expect("other sighash", grdzk_bundle_verify(body, body_len, auth, auth_len, community, now, other_sighash, effects),
+    expect("other sighash", grdzk_bundle_verify(body, body_len, auth, auth_len, community, now, other_sighash, effects, sizeof effects, &actions),
            GRDZK_ERR_SPEND_AUTH);
+    expect("no actions reported on failure", (int32_t)actions, 0);
 
     /* the proof computes the decay for `now` */
-    expect("other created_at", grdzk_bundle_verify(body, body_len, auth, auth_len, community, now + 3600, sighash, effects),
+    expect("other created_at", grdzk_bundle_verify(body, body_len, auth, auth_len, community, now + 3600, sighash, effects, sizeof effects, &actions),
            GRDZK_ERR_PROOF);
 
     /* a flipped proof byte */
     auth[20] ^= 1;
-    int32_t rc = grdzk_bundle_verify(body, body_len, auth, auth_len, community, now, sighash, effects);
+    int32_t rc = grdzk_bundle_verify(body, body_len, auth, auth_len, community, now, sighash, effects, sizeof effects, &actions);
     printf("%-44s %4d %s\n", "flipped proof byte", rc, rc != GRDZK_OK ? "ok" : "FAILED");
     if (rc == GRDZK_OK) failures++;
     auth[20] ^= 1;
@@ -72,13 +95,13 @@ int main(int argc, char **argv) {
     uint8_t *longer = malloc(auth_len + 1);
     memcpy(longer, auth, auth_len);
     longer[auth_len] = 0;
-    expect("trailing byte in authorization", grdzk_bundle_verify(body, body_len, longer, auth_len + 1, community, now, sighash, effects),
+    expect("trailing byte in authorization", grdzk_bundle_verify(body, body_len, longer, auth_len + 1, community, now, sighash, effects, sizeof effects, &actions),
            GRDZK_ERR_WIRE);
     free(longer);
 
-    expect("truncated bundle", grdzk_bundle_verify(body, body_len - 5, auth, auth_len, community, now, sighash, effects),
+    expect("truncated bundle", grdzk_bundle_verify(body, body_len - 5, auth, auth_len, community, now, sighash, effects, sizeof effects, &actions),
            GRDZK_ERR_WIRE);
-    expect("null pointer", grdzk_bundle_verify(NULL, 0, auth, auth_len, community, now, sighash, effects),
+    expect("null pointer", grdzk_bundle_verify(NULL, 0, auth, auth_len, community, now, sighash, effects, sizeof effects, &actions),
            GRDZK_ERR_NULL_POINTER);
 
     /* the sighash of a body is stable and depends on every byte */

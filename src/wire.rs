@@ -14,7 +14,8 @@
 //!   disagree on duplicates (prost merges sub-messages, pbtools replaces them), so without this
 //!   the node's parser and this one could see different anchors or nullifiers in the same bytes;
 //!   and the authorisation, which no signature covers, could be changed by anyone relaying it
-//! * every field has its exact length, the proof included (halo2 would ignore trailing bytes)
+//! * every field has its exact length, the proof the one for its number of actions (halo2 would
+//!   ignore trailing bytes)
 //! * every point and field element has its canonical encoding, and the points are not the identity
 //!
 //! all before any cryptography runs.
@@ -26,12 +27,15 @@ use prost::Message;
 use reddsa::Signature;
 use zcash_note_encryption::{EphemeralKeyBytes, ENC_CIPHERTEXT_SIZE, OUT_CIPHERTEXT_SIZE};
 
-use crate::bundle::{Action, Bundle, ACTIONS, CIRCUIT_VERSION, PROOF_SIZE};
+use crate::bundle::{proof_size, Action, Bundle, CIRCUIT_VERSION, MAX_ACTIONS};
 
 /// Upper bounds for the encoded messages, checked before decoding allocates anything. The exact
 /// sizes are fixed by the checks after decoding; these only keep garbage cheap.
-pub const MAX_SHIELDED_BUNDLE_SIZE: usize = 4 * 1024;
-pub const MAX_AUTHORIZATION_SIZE: usize = PROOF_SIZE + 1024;
+pub const MAX_SHIELDED_BUNDLE_SIZE: usize = 8 * 1024;
+pub const MAX_AUTHORIZATION_SIZE: usize = match proof_size(MAX_ACTIONS) {
+    Some(size) => size + 1024,
+    None => panic!("MAX_ACTIONS has a proof size"),
+};
 use crate::note_encryption::EncryptedNote;
 
 pub type Base = pallas::Base;
@@ -171,7 +175,7 @@ pub fn shielded_from_wire(shielded: &ShieldedBundle) -> Result<(Base, Vec<Action
     if !shielded.cross_community_cv.is_empty() {
         return Err(WireError::CrossCommunityNotSupported);
     }
-    if shielded.actions.len() != ACTIONS {
+    if proof_size(shielded.actions.len()).is_none() {
         return Err(WireError::WrongActionCount(shielded.actions.len()));
     }
     let anchor = shielded.anchor.as_ref().ok_or(WireError::MissingAnchor)?;
@@ -179,7 +183,7 @@ pub fn shielded_from_wire(shielded: &ShieldedBundle) -> Result<(Base, Vec<Action
         return Err(WireError::UnsupportedTreeEpoch(anchor.tree_epoch));
     }
 
-    let mut actions = Vec::with_capacity(ACTIONS);
+    let mut actions = Vec::with_capacity(shielded.actions.len());
     for a in &shielded.actions {
         let enc_ciphertext: [u8; ENC_CIPHERTEXT_SIZE] = a
             .enc_ciphertext
@@ -216,10 +220,10 @@ pub fn from_wire(
     now: u64,
 ) -> Result<Bundle, WireError> {
     let (anchor, actions) = shielded_from_wire(shielded)?;
-    if authorization.spend_auth_sigs.len() != ACTIONS {
+    if authorization.spend_auth_sigs.len() != actions.len() {
         return Err(WireError::WrongActionCount(authorization.spend_auth_sigs.len()));
     }
-    if authorization.proof.len() != PROOF_SIZE {
+    if Some(authorization.proof.len()) != proof_size(actions.len()) {
         return Err(WireError::WrongLength("proof"));
     }
 
