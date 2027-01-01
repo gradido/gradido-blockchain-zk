@@ -100,7 +100,7 @@ void grdzk_buffer_free(grdzk_buffer* buf);
 /*! A bundle has 2 or 8 actions. A buffer of GRDZK_BUNDLE_MAX_EFFECTS_SIZE holds the effects of
  *  either. */
 #define GRDZK_BUNDLE_MAX_ACTIONS      8
-#define GRDZK_BUNDLE_MAX_EFFECTS_SIZE (32 + 64 * GRDZK_BUNDLE_MAX_ACTIONS)
+#define GRDZK_BUNDLE_MAX_EFFECTS_SIZE (48 + 64 * GRDZK_BUNDLE_MAX_ACTIONS)
 
 /*! Build the keys of the shielded transfer circuit up front (about a second). */
 int32_t grdzk_bundle_init(void);
@@ -111,15 +111,16 @@ int32_t grdzk_bundle_init(void);
  *  they appear in the transaction, do not re-encode them.
  *
  *  Checks that no note is spent twice within the bundle; whether a nullifier was spent by an
- *  earlier transaction is for the node to check.
+ *  earlier transaction is for the node to check. All notes of the bundle carry the coin of one
+ *  community, which is part of the effects; it may differ from the community of the transfer.
  *
  *  \param shielded       serialised ShieldedBundle (inside the transaction body)
  *  \param authorization  serialised ShieldedAuthorization (next to the body)
- *  \param community      32 bytes, field element of the transaction's community
+ *  \param community      16 bytes, UUID of the transaction's community, as written
  *  \param now            TransactionBody.created_at in seconds
  *  \param sighash        32 bytes the signatures cover, grdzk_body_sighash(body_bytes)
- *  \param out_effects    written on success, 32 + 64 * n bytes for n actions:
- *                        anchor root | nullifier 0 | cm 0 | ... | nullifier n-1 | cm n-1
+ *  \param out_effects    written on success, 48 + 64 * n bytes for n actions:
+ *                        anchor root (32) | coin community (16) | nullifier 0 | cm 0 | ... | nullifier n-1 | cm n-1
  *  \param out_effects_size  size of the out_effects buffer in bytes; never written beyond
  *  \param out_actions    receives n on success and with GRDZK_ERR_BUFFER_TOO_SMALL (then
  *                        nothing was verified and out_effects is untouched), otherwise 0
@@ -165,7 +166,8 @@ int32_t grdzk_tree_root(const GrdzkTree* tree, uint8_t* out);
 /*! Number of notes in the tree = position of the next note. */
 int32_t grdzk_tree_size(const GrdzkTree* tree, uint64_t* out);
 
-/*! Note commitment of a public creation.
+/*! Note commitment of a public creation. Its coins are those of the community itself.
+ *  \param community     16 bytes, UUID of the community, as written
  *  \param value         GradidoUnit, below 2^63
  *  \param created_at    seconds, below 2^40
  *  \param expiry_epoch  below 2^16

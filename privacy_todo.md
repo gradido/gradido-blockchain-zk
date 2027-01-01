@@ -78,7 +78,7 @@ halo2 (`halo2_proofs` + `halo2_gadgets`), Pasta-Kurven, IPA, **kein Trusted Setu
 > **Stand:** dieses Repository (`gradido-blockchain-zk`) enthält die Action mit exaktem Decay
 > (k=11), Schlüssel, Adressen, Notenverschlüsselung, Signaturen, Commitment-Tree, Bundle,
 > Wire-Format, C-ABI für den Node und den Signer als WebAssembly. Transfer mit 2 Actions:
-> ~700 ms beweisen, 7 ms prüfen, 9,9 KB. Details, Messwerte und Security Review in `README.md`.
+> ~650 ms beweisen, 7 ms prüfen, 9,8 KB; mit 8 Actions: ~2,2 s, 14 ms, 30,4 KB. Details, Messwerte und Security Review in `README.md`.
 Gadgets aus `orchard` übernehmen (Sinsemilla-Merkle, Poseidon, ECC, NoteCommit, Nullifier,
 SpendAuth-Rerandomisierung) — ca. 70 % wiederverwendbar. Als Rust-Crate `gradido-blockchain-zk` mit
 C-ABI, Muster analog `iota_rust_clib`. Richtwerte Orchard: k≈11, Proof ~3 KB, Beweis 1–3 s
@@ -116,20 +116,29 @@ historische Zeitstempel.
 ```
 Note = (community_id, coin_community_id, note_kind, d, pk_d,
         value, t_note, expiry_epoch, memo_cm, rho, rseed)
-cm   = Poseidon(community, coin_community, value|t_note, kind|expiry,
+cm   = Poseidon(value|t_note|coin_community, kind|expiry|community,
                 g_d, pk_d, rho, psi, memo_cm, rcm)
 nf   = Poseidon(nk, rho, cm)
 ivk  = Poseidon(ak_x, nk, rivk)          -- im Circuit abgeleitet
 ```
-(Stand `gradido-blockchain-zk`, Circuit-Version 2.)
+(Stand `gradido-blockchain-zk`, Circuit-Version 3.)
 - `(d, pk_d)`: Orchard-Adresse mit Diversifier (E14), `pk_d = [ivk]·g_d`. Committet wird
   `g_d`, nicht `d` (wie Orchard): sonst könnte jeder, der eine Note kennt, sie mit
   `g_d := pk_d` ausgeben. `value` hat 63 Bit (int64 ≥ 0), `note_kind` 1 Bit.
 - `rho` einer Transfer-Note ist der Nullifier der ausgegebenen Note, `rho` einer Schöpfung
   wird aus ihrer Tree-Position abgeleitet (gleiche Schöpfungsfelder ergeben trotzdem
   verschiedene Notes).
-- `community` ist öffentlicher Input des Proofs; bis Cross-Community-Transfers kommen gilt
-  `coin_community = community` für alle Notes einer Action.
+- `community` und `coin_community` sind öffentliche Inputs des Proofs. Coins behalten ihre
+  Herkunft: Ein A-Coin kann in Community B liegen und bleibt dort ein A-Coin. Alle Notes eines
+  Transfers haben dieselbe Herkunft, auch die Dummy-Notes; wer mit gemischten Coins zahlt,
+  braucht einen Transfer je Herkunft. Bei Schöpfungen gilt `coin_community = community`.
+  **Entschieden:** Die Herkunft bleibt sichtbar. Verborgen kostet etwa 41 Zeilen
+  mehr (Prototyp); frei sind 40 (2002 von 2042 nutzbaren belegt), es bräuchte also wohl k = 12
+  und damit etwa die doppelte Beweiszeit.
+- **Entschieden:** Der Decay im Circuit ist bitgenau `grdd_unit_calculate_decay` aus unit.c, nicht
+  die Fenster-Variante.
+- Communities sind überall ihre UUID, 16 Byte in Schreibreihenfolge (`CommunityId`). Im
+  Commitment liegen sie gepackt über anderen Feldern; breiter als 128 Bit dürfen sie nie sein.
 - `note_kind ∈ {normal, deferred}` ersetzt `addr_type`. Einen Adresstyp des Empfängers
   kann niemand mehr zertifizieren (kein Register, E14).
 - `memo_cm`: bindet das Memo (E15).
@@ -588,9 +597,9 @@ Quelle: `src/interaction/validate/`
 
 Schöpfungs-Notes werden hier ganz normal als Inputs ausgegeben.
 
-**Stand `gradido-blockchain-zk` (Circuit-Version 2), noch nicht umgesetzt:** Zeitschloss für
+**Stand `gradido-blockchain-zk` (Circuit-Version 3), noch nicht umgesetzt:** Zeitschloss für
 Deferred/Redeem (E8) und `expiry_epoch`-Check (E10) — `note_kind` und `expiry_epoch` werden nur
-committet und bereichsgeprüft; Cross-Community-Coins (bis dahin `coin_community = community`).
+committet und bereichsgeprüft; Transfers zwischen Communities (`cross_community_cv`).
 
 ### Circuit B — Creation: **entfällt**
 Die Schöpfung ist öffentlich, der Node rechnet `cm` selbst (E7), und der Signierer ist ein
@@ -627,7 +636,9 @@ Keine Rückwärtskompatibilität nötig — es gibt keine alte Chain.
   Typen würden verraten, dass ein Transaktionslink erstellt oder eingelöst wurde. Die Art der
   Note und das Zeitschloss stecken in der Note und werden vom Proof erzwungen (E8).
 - **Aufteilung nach Sighash:** `ShieldedBundle` (Anchor, Actions, `cross_community_cv`,
-  `circuit_version`) liegt im `TransactionBody` und ist damit über `body_bytes` signiert.
+  `circuit_version`, `coin_community`) liegt im `TransactionBody` und ist damit über
+  `body_bytes` signiert. `coin_community = 5` (16 Byte UUID, immer gesetzt) fehlt noch in
+  `shielded.proto`.
   `ShieldedAuthorization` (Proof, `spend_auth_sigs`, `binding_sig`) liegt in
   `GradidoTransaction` außerhalb der Signatur — wie bei Orchard, wo Proof und Signaturen nicht
   Teil des Sighash sind.
@@ -676,7 +687,8 @@ verborgen.
 
 ## 7. Was öffentlich bleibt
 
-Transaktionstyp, Zeitstempel, Community-ID, Cross-Group-Richtung, Anzahl Actions (→ padden).
+Transaktionstyp, Zeitstempel, Community-ID, Cross-Group-Richtung, Anzahl Actions (nur 2 oder 8,
+mit Dummys aufgefüllt), Herkunft der Coins (`coin_community`).
 
 Schöpfungen bleiben bewusst öffentlich (E7): Betrag, Zieldatum, Kategorie, Projektbezug,
 Monatsadresse, Signierer, `memo_cm`. Daraus ablesbar — und gewollt für die
@@ -709,7 +721,8 @@ Die zweite Zeile rechtfertigt den Aufwand.
    Empfängerregister mehr (E14).
 4. ~~Zielmonat der Schöpfung öffentlich lassen oder verbergen?~~ **Entschieden:** Schöpfung
    öffentlich inkl. Kategorie, Projektbezug und Monatsadresse (E7).
-5. Action-Padding: 2/2 unter Hedera, 4/4 bei eigenem Ledger — ab wann umstellen?
+5. ~~Action-Padding~~ **Entschieden:** zwei feste Größen, 2 Actions (normal) und 8 (viele kleine
+   Notes zusammenlegen).
 6. In-Browser-Proving für Selbstverwahrer: halo2/WASM liegt heute bei ~10–60 s für einen
    Orchard-großen Circuit → spricht für native App. Nicht auf delegiertes Proving mit
    Blinding setzen, das ist Forschung.

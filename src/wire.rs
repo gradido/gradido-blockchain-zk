@@ -3,7 +3,8 @@
 //! `ShieldedBundle` goes into the transaction body and is covered by the signatures;
 //! `ShieldedAuthorization` (proof and signatures) sits next to the body in `GradidoTransaction`.
 //! Time and community are not repeated here — they come from `TransactionBody.created_at` and
-//! the community the transaction belongs to.
+//! the community the transaction belongs to. The origin of the coins is not fixed by the
+//! transaction, so it is always written out, also when it is the community itself.
 //!
 //! The messages are written out by hand with `prost` derives instead of generated, so no
 //! protoc is needed; the C side decodes the same bytes with its pbtools code.
@@ -27,6 +28,7 @@ use prost::Message;
 use reddsa::Signature;
 use zcash_note_encryption::{EphemeralKeyBytes, ENC_CIPHERTEXT_SIZE, OUT_CIPHERTEXT_SIZE};
 
+use crate::note::CommunityId;
 use crate::bundle::{proof_size, Action, Bundle, CIRCUIT_VERSION, MAX_ACTIONS};
 
 /// Upper bounds for the encoded messages, checked before decoding allocates anything. The exact
@@ -76,6 +78,9 @@ pub struct ShieldedBundle {
     pub cross_community_cv: Vec<u8>,
     #[prost(uint32, tag = "4")]
     pub circuit_version: u32,
+    /// home community of the coins, 16 byte UUID
+    #[prost(bytes = "vec", tag = "5")]
+    pub coin_community: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -125,9 +130,9 @@ fn point(field: &'static str, bytes: &[u8]) -> Result<pallas::Affine, WireError>
     Ok(p)
 }
 
-/// The part of a bundle inside the transaction body: anchor and actions. It exists before the
-/// bundle is authorised, because the signatures cover the body it sits in.
-pub fn shielded_to_wire(anchor: Base, actions: &[Action]) -> ShieldedBundle {
+/// The part of a bundle inside the transaction body: anchor, origin of the coins and actions. It
+/// exists before the bundle is authorised, because the signatures cover the body it sits in.
+pub fn shielded_to_wire(anchor: Base, coin_community: CommunityId, actions: &[Action]) -> ShieldedBundle {
     ShieldedBundle {
         anchor: Some(Anchor { root: anchor.to_repr().to_vec(), tree_epoch: 0 }),
         actions: actions
@@ -144,17 +149,18 @@ pub fn shielded_to_wire(anchor: Base, actions: &[Action]) -> ShieldedBundle {
             .collect(),
         cross_community_cv: Vec::new(),
         circuit_version: CIRCUIT_VERSION,
+        coin_community: coin_community.0.to_vec(),
     }
 }
 
 /// Serialised `ShieldedBundle`, what goes into `TransactionBody.shielded_transfer`.
-pub fn encode_shielded(anchor: Base, actions: &[Action]) -> Vec<u8> {
-    shielded_to_wire(anchor, actions).encode_to_vec()
+pub fn encode_shielded(anchor: Base, coin_community: CommunityId, actions: &[Action]) -> Vec<u8> {
+    shielded_to_wire(anchor, coin_community, actions).encode_to_vec()
 }
 
 /// Splits a bundle into the part inside the body and the authorisation next to it.
 pub fn to_wire(bundle: &Bundle) -> (ShieldedBundle, ShieldedAuthorization) {
-    let shielded = shielded_to_wire(bundle.anchor, &bundle.actions);
+    let shielded = shielded_to_wire(bundle.anchor, bundle.coin_community, &bundle.actions);
     let authorization = ShieldedAuthorization {
         proof: bundle.proof.clone(),
         spend_auth_sigs: bundle
@@ -167,8 +173,16 @@ pub fn to_wire(bundle: &Bundle) -> (ShieldedBundle, ShieldedAuthorization) {
     (shielded, authorization)
 }
 
-/// Anchor and actions of a `ShieldedBundle`, checked field by field.
-pub fn shielded_from_wire(shielded: &ShieldedBundle) -> Result<(Base, Vec<Action>), WireError> {
+/// The checked content of a `ShieldedBundle`.
+#[derive(Clone, Debug)]
+pub struct Shielded {
+    pub anchor: Base,
+    pub coin_community: CommunityId,
+    pub actions: Vec<Action>,
+}
+
+/// Anchor, origin and actions of a `ShieldedBundle`, checked field by field.
+pub fn shielded_from_wire(shielded: &ShieldedBundle) -> Result<Shielded, WireError> {
     if shielded.circuit_version != CIRCUIT_VERSION {
         return Err(WireError::WrongCircuitVersion(shielded.circuit_version));
     }
@@ -209,17 +223,23 @@ pub fn shielded_from_wire(shielded: &ShieldedBundle) -> Result<(Base, Vec<Action
             },
         });
     }
-    Ok((base("anchor", &anchor.root)?, actions))
+    Ok(Shielded {
+        anchor: base("anchor", &anchor.root)?,
+        coin_community: CommunityId(
+            shielded.coin_community.as_slice().try_into().map_err(|_| WireError::WrongLength("coin_community"))?,
+        ),
+        actions,
+    })
 }
 
 /// Rebuilds a bundle from the wire, with the time and community of the transaction.
 pub fn from_wire(
     shielded: &ShieldedBundle,
     authorization: &ShieldedAuthorization,
-    community: Base,
+    community: CommunityId,
     now: u64,
 ) -> Result<Bundle, WireError> {
-    let (anchor, actions) = shielded_from_wire(shielded)?;
+    let Shielded { anchor, coin_community, actions } = shielded_from_wire(shielded)?;
     if authorization.spend_auth_sigs.len() != actions.len() {
         return Err(WireError::WrongActionCount(authorization.spend_auth_sigs.len()));
     }
@@ -240,6 +260,7 @@ pub fn from_wire(
         anchor,
         now,
         community,
+        coin_community,
         actions,
         proof: authorization.proof.clone(),
         spend_auth_sigs,
@@ -264,8 +285,8 @@ fn decode_shielded_message(bytes: &[u8]) -> Result<ShieldedBundle, WireError> {
     Ok(shielded)
 }
 
-/// Anchor and actions from a serialised `ShieldedBundle`, as strictly as `decode`.
-pub fn decode_shielded(bytes: &[u8]) -> Result<(Base, Vec<Action>), WireError> {
+/// The content of a serialised `ShieldedBundle`, as strictly as `decode`.
+pub fn decode_shielded(bytes: &[u8]) -> Result<Shielded, WireError> {
     shielded_from_wire(&decode_shielded_message(bytes)?)
 }
 
@@ -273,7 +294,7 @@ pub fn decode_shielded(bytes: &[u8]) -> Result<(Base, Vec<Action>), WireError> {
 pub fn decode(
     shielded_bytes: &[u8],
     authorization_bytes: &[u8],
-    community: Base,
+    community: CommunityId,
     now: u64,
 ) -> Result<Bundle, WireError> {
     if authorization_bytes.len() > MAX_AUTHORIZATION_SIZE {

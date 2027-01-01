@@ -9,9 +9,9 @@
 //! const fvk = viewingKey(sk);                              // 128 bytes, for the community server
 //! const addr = address(sk, diversifier, communityId);      // "gdd1..."
 //!
-//! const review = reviewSigningRequest(sk, community, communityId, requestBytes);
+//! const review = reviewSigningRequest(sk, communityId, requestBytes);
 //! // show review.payments and review.change, ask the owner
-//! const { signatures } = signSigningRequest(sk, community, communityId, requestBytes);
+//! const { signatures } = signSigningRequest(sk, communityId, requestBytes);
 //! ```
 //!
 //! Every function throws an `Error` with the reason when a check fails. The spending key is
@@ -20,15 +20,13 @@
 //! Build: `cargo build --release --target wasm32-unknown-unknown --lib`, then
 //! `wasm-bindgen --target web` (or `nodejs`) with the wasm-bindgen CLI version of Cargo.lock.
 
-use ff::PrimeField;
 use js_sys::{Array, BigInt, Object, Reflect, Uint8Array};
-use pasta_curves::pallas;
 use rand::rngs::OsRng;
 use wasm_bindgen::prelude::*;
 
 use crate::address;
 use crate::keys::SpendingKey;
-use crate::note::NoteKind;
+use crate::note::{CommunityId, NoteKind};
 use crate::signer::{self, Review, SigningRequest};
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -50,6 +48,8 @@ export interface Payment {
 export interface Review {
   /** seconds */
   createdAt: number;
+  /** home community of the coins, 16-byte id; show it unless it is the own community */
+  coinCommunity: Uint8Array;
   payments: Payment[];
   /** GradidoUnit that comes back to the owner's own addresses */
   change: bigint;
@@ -81,11 +81,6 @@ fn spending_key(bytes: &[u8]) -> Result<SpendingKey, JsError> {
     Ok(SpendingKey::from_bytes(array(bytes, "spending key")?))
 }
 
-fn community(bytes: &[u8]) -> Result<pallas::Base, JsError> {
-    Option::from(pallas::Base::from_repr(array(bytes, "community")?))
-        .ok_or_else(|| JsError::new("community is not a canonical field element"))
-}
-
 fn set(object: &Object, key: &str, value: impl Into<JsValue>) {
     Reflect::set(object, &JsValue::from_str(key), &value.into()).expect("setting a property of a plain object");
 }
@@ -100,11 +95,11 @@ fn unpadded(data: &[u8]) -> Uint8Array {
     bytes(&data[..end])
 }
 
-fn review_object(review: &Review, community_id: &[u8; 16]) -> Object {
+fn review_object(review: &Review, community: CommunityId) -> Object {
     let payments = Array::new();
     for p in &review.payments {
         let payment = Object::new();
-        set(&payment, "address", address::encode(&p.address, community_id));
+        set(&payment, "address", address::encode(&p.address, &community.0));
         set(&payment, "value", BigInt::from(p.value));
         set(&payment, "kind", match p.kind {
             NoteKind::Normal => "normal",
@@ -116,6 +111,7 @@ fn review_object(review: &Review, community_id: &[u8; 16]) -> Object {
     }
     let object = Object::new();
     set(&object, "createdAt", review.created_at as f64);
+    set(&object, "coinCommunity", bytes(&review.coin_community.0));
     set(&object, "payments", payments);
     set(&object, "change", BigInt::from(review.change));
     set(&object, "spends", review.spends as u32);
@@ -171,20 +167,19 @@ pub fn decode_address(text: &str) -> Result<Object, JsError> {
 }
 
 /// Checks a signing request against the key without signing:
-/// `{ createdAt, payments: [{ address, value, kind, memo, freeMemo }], change, spends, sighash }`.
-/// `community` is the 32-byte field element of the community, `communityId` its 16-byte id for
-/// the address encoding.
+/// `{ createdAt, coinCommunity, payments: [{ address, value, kind, memo, freeMemo }], change, spends, sighash }`.
+/// `communityId` is the 16-byte id (UUID) of the community.
 #[wasm_bindgen(js_name = reviewSigningRequest, unchecked_return_type = "Review")]
 pub fn review_signing_request(
     #[wasm_bindgen(js_name = spendingKey)] spending_key_bytes: &[u8],
-    #[wasm_bindgen(js_name = community)] community_bytes: &[u8],
     #[wasm_bindgen(js_name = communityId)] community_id: &[u8],
     request: &[u8],
 ) -> Result<Object, JsError> {
     let request = SigningRequest::decode(request).map_err(|e| JsError::new(&format!("{e:?}")))?;
-    let review = signer::review(&request, &spending_key(spending_key_bytes)?, community(community_bytes)?)
+    let community = CommunityId(array(community_id, "community id")?);
+    let review = signer::review(&request, &spending_key(spending_key_bytes)?, community)
         .map_err(|e| JsError::new(&format!("{e:?}")))?;
-    Ok(review_object(&review, &array(community_id, "community id")?))
+    Ok(review_object(&review, community))
 }
 
 /// Checks the request and signs it: `{ review, signatures: [Uint8Array(64), ...] }`. The
@@ -192,20 +187,20 @@ pub fn review_signing_request(
 #[wasm_bindgen(js_name = signSigningRequest, unchecked_return_type = "Signed")]
 pub fn sign_signing_request(
     #[wasm_bindgen(js_name = spendingKey)] spending_key_bytes: &[u8],
-    #[wasm_bindgen(js_name = community)] community_bytes: &[u8],
     #[wasm_bindgen(js_name = communityId)] community_id: &[u8],
     request: &[u8],
 ) -> Result<Object, JsError> {
     let request = SigningRequest::decode(request).map_err(|e| JsError::new(&format!("{e:?}")))?;
+    let community = CommunityId(array(community_id, "community id")?);
     let (review, signatures) =
-        signer::sign(&request, &spending_key(spending_key_bytes)?, community(community_bytes)?, &mut OsRng)
+        signer::sign(&request, &spending_key(spending_key_bytes)?, community, &mut OsRng)
             .map_err(|e| JsError::new(&format!("{e:?}")))?;
     let list = Array::new();
     for signature in &signatures {
         list.push(&bytes(&signer::signature_bytes(signature)));
     }
     let object = Object::new();
-    set(&object, "review", review_object(&review, &array(community_id, "community id")?));
+    set(&object, "review", review_object(&review, community));
     set(&object, "signatures", list);
     Ok(object)
 }

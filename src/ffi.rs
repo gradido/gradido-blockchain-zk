@@ -175,7 +175,7 @@ pub unsafe extern "C" fn grdzk_buffer_free(buf: *mut GrdzkBuffer) {
 
 use crate::bundle;
 use crate::keys::Address;
-use crate::note::{creation_rho, from_parts, NoteKind, RandomSeed};
+use crate::note::{creation_rho, from_parts, CommunityId, NoteKind, RandomSeed};
 use crate::tree::CommitmentTree;
 use crate::wire;
 
@@ -194,6 +194,11 @@ unsafe fn slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     } else {
         Some(std::slice::from_raw_parts(ptr, len))
     }
+}
+
+/// A community is its 16-byte UUID.
+unsafe fn community_id(ptr: *const u8) -> Option<CommunityId> {
+    slice(ptr, 16).map(|s| CommunityId(s.try_into().unwrap()))
 }
 
 unsafe fn array32(ptr: *const u8) -> Option<[u8; 32]> {
@@ -215,21 +220,21 @@ pub extern "C" fn grdzk_bundle_init() -> i32 {
 pub const GRDZK_BUNDLE_MAX_ACTIONS: usize = bundle::MAX_ACTIONS;
 pub const GRDZK_BUNDLE_MAX_EFFECTS_SIZE: usize = effects_size(GRDZK_BUNDLE_MAX_ACTIONS);
 
-/// What `grdzk_bundle_verify` writes: the anchor root, then nullifier and note commitment of
-/// every action, 32 bytes each.
+/// What `grdzk_bundle_verify` writes: the anchor root (32 bytes), the home community of the coins
+/// (16), then nullifier and note commitment of every action (32 each).
 const fn effects_size(actions: usize) -> usize {
-    32 + 64 * actions
+    48 + 64 * actions
 }
 
 /// Verify proof and signatures of a shielded transfer.
 ///
 /// `shielded`/`authorization` are the serialised `ShieldedBundle` and `ShieldedAuthorization`,
-/// exactly as they appear in the transaction (not re-encoded), `community` the 32-byte field
-/// element of the transaction's community, `now` its `created_at` in seconds, `sighash` the
+/// exactly as they appear in the transaction (not re-encoded), `community` the 16-byte UUID of
+/// the transaction's community, `now` its `created_at` in seconds, `sighash` the
 /// 32-byte hash the signatures cover.
 ///
-/// On success `out_actions` receives the number of actions `n` and `out_effects` `32 + 64 * n`
-/// bytes: `anchor | nf_0 | cm_0 | ... | nf_(n-1) | cm_(n-1)`. The node checks anchor and
+/// On success `out_actions` receives the number of actions `n` and `out_effects` `48 + 64 * n`
+/// bytes: `anchor | coin_community | nf_0 | cm_0 | ... | nf_(n-1) | cm_(n-1)`. The node checks anchor and
 /// nullifiers against its state and appends the commitments from there. `out_effects_size` is
 /// the size of the caller's buffer; if it is too small, nothing is verified or written to it,
 /// `out_actions` gets `n` and the result is `GRDZK_ERR_BUFFER_TOO_SMALL`. On any other error
@@ -255,14 +260,11 @@ pub unsafe extern "C" fn grdzk_bundle_verify(
         let (Some(body), Some(auth), Some(community), Some(sighash), false) = (
             slice(shielded, shielded_len),
             slice(authorization, authorization_len),
-            array32(community),
+            community_id(community),
             array32(sighash),
             out_effects.is_null(),
         ) else {
             return GRDZK_ERR_NULL_POINTER;
-        };
-        let Some(community) = field_from_bytes(&community) else {
-            return GRDZK_ERR_BAD_VALUE;
         };
         let Ok(bundle) = wire::decode(body, auth, community, now) else {
             return GRDZK_ERR_WIRE;
@@ -276,6 +278,7 @@ pub unsafe extern "C" fn grdzk_bundle_verify(
             Ok(()) => {
                 let mut effects = Vec::with_capacity(effects_size(actions));
                 effects.extend_from_slice(&bundle.anchor.to_repr());
+                effects.extend_from_slice(&bundle.coin_community.0);
                 for action in &bundle.actions {
                     effects.extend_from_slice(&action.nullifier.to_repr());
                     effects.extend_from_slice(&action.cm.to_repr());
@@ -385,6 +388,8 @@ pub unsafe extern "C" fn grdzk_tree_size(tree: *const GrdzkTree, out: *mut u64) 
 
 /// Note commitment of a public creation (E7): the node computes it from the public fields.
 ///
+/// A creation makes coins of the community itself, so its `coin_community` is `community`.
+///
 /// `address` is the raw 43-byte address (diversifier and compressed pk_d), `position` the leaf
 /// position the note gets in the tree (its `rho` is derived from it, `note::creation_rho`),
 /// `rseed` and `memo_cm` 32 bytes each as published.
@@ -402,7 +407,7 @@ pub unsafe extern "C" fn grdzk_creation_commitment(
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (Some(community), Some(address), Some(rseed), Some(memo_cm), false) = (
-            array32(community),
+            community_id(community),
             slice(address, 43),
             array32(rseed),
             array32(memo_cm),
@@ -410,7 +415,7 @@ pub unsafe extern "C" fn grdzk_creation_commitment(
         ) else {
             return GRDZK_ERR_NULL_POINTER;
         };
-        let (Some(community), Some(memo_cm)) = (field_from_bytes(&community), field_from_bytes(&memo_cm)) else {
+        let Some(memo_cm) = field_from_bytes(&memo_cm) else {
             return GRDZK_ERR_BAD_VALUE;
         };
         let Some(address) = Address::from_raw(address.try_into().unwrap()) else {

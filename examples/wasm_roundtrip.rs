@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ff::{Field, PrimeField};
+use ff::Field;
 use pasta_curves::pallas;
 use rand::{rngs::StdRng, SeedableRng};
 
 use gradido_blockchain_zk::bundle::{body_sighash, build, Ledger, OutputInfo, SpendInfo};
 use gradido_blockchain_zk::keys::SpendingKey;
-use gradido_blockchain_zk::note::{from_parts, NoteKind, RandomSeed};
+use gradido_blockchain_zk::note::{from_parts, CommunityId, NoteKind, RandomSeed};
 use gradido_blockchain_zk::note_encryption::NoteWithSeed;
 use gradido_blockchain_zk::signer::{MemoOpening, SigningRequest};
 use gradido_blockchain_zk::tree::CommitmentTree;
@@ -38,8 +38,7 @@ fn main() {
     let write = |name: &str, data: &[u8]| std::fs::write(dir.join(name), data).unwrap();
 
     let mut rng = StdRng::seed_from_u64(1);
-    let community = Base::from(7);
-    let community_id = [0x42u8; 16];
+    let community = CommunityId([0x42; 16]);
     let now = 1_800_000_000u64;
     let alice = SpendingKey::from_bytes([1u8; 32]);
     let fvk = alice.full_viewing_key();
@@ -57,7 +56,7 @@ fn main() {
     tree.checkpoint();
     let spend = SpendInfo { fvk, note: NoteWithSeed { note, rseed }, position: u64::from(position) as u32,
         path: tree.witness(position).unwrap() };
-    let spendable = decay::decay_windowed(1_000_0000, 100 * 86_400);
+    let spendable = decay::decay(1_000_0000, 100 * 86_400);
 
     // the server: 300 GDD to Bob with a memo, the rest back to Alice
     let outputs = |to: gradido_blockchain_zk::keys::Address| {
@@ -69,7 +68,7 @@ fn main() {
         vec![payment, OutputInfo::new(fvk.address([2u8; 11]), spendable - 300_0000)]
     };
     let build_request = |to, rng: &mut StdRng| {
-        let unauthorized = build(community, ledger.tree.root(), now, vec![spend.clone()], outputs(to), Some(fvk.ovk), rng)
+        let unauthorized = build(community, community, ledger.tree.root(), now, vec![spend.clone()], outputs(to), Some(fvk.ovk), rng)
             .expect("build");
         let body = wire::encode_transfer_body(now, 4, &unauthorized.shielded_bytes());
         let request = unauthorized.signing_request(body);
@@ -82,10 +81,9 @@ fn main() {
 
     write("spending_key.bin", &alice.to_bytes());
     write("viewing_key.bin", &fvk.to_bytes());
-    write("community.bin", &community.to_repr());
-    write("community_id.bin", &community_id);
-    write("own_address.txt", address::encode(&fvk.address([2u8; 11]), &community_id).as_bytes());
-    write("bob_address.txt", address::encode(&bob, &community_id).as_bytes());
+    write("community_id.bin", &community.0);
+    write("own_address.txt", address::encode(&fvk.address([2u8; 11]), &community.0).as_bytes());
+    write("bob_address.txt", address::encode(&bob, &community.0).as_bytes());
     write("change.txt", (spendable - 300_0000).to_string().as_bytes());
     write("request.bin", &request.encode());
     write("evil_request.bin", &evil.encode());

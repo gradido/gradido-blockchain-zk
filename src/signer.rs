@@ -11,6 +11,8 @@
 //! 2. the body itself: a local shielded transfer and nothing else (`wire::parse_transfer_body`)
 //! 3. every created note: its commitment must be the one in the body, its ciphertexts must be
 //!    exactly what encrypting the opening gives, its memo must match `memo_cm`
+//!    The origin of the coins is part of the commitment, so it is checked here too, and the device
+//!    shows it
 //! 4. every created note is sorted into own (change), value 0 (padding) or a payment, and the
 //!    payments are what the device shows
 //! 5. it signs only actions whose `rk` is derived from its own `ak`
@@ -36,10 +38,10 @@ use reddsa::{orchard::SpendAuth, Signature};
 use crate::bundle::body_sighash;
 use crate::keys::{Address, SpendingKey};
 use crate::memo::{self, MEMO_LEN};
-use crate::note::{from_parts, NoteError, NoteKind, RandomSeed};
+use crate::note::{from_parts, CommunityId, NoteError, NoteKind, RandomSeed};
 use crate::note_encryption::{encrypt, GradidoDomain, NoteWithSeed, FREE_MEMO_SIZE};
 use crate::signature;
-use crate::wire::{self, WireError};
+use crate::wire::{self, Shielded, WireError};
 
 pub type Base = pallas::Base;
 
@@ -92,6 +94,9 @@ pub struct Payment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Review {
     pub created_at: u64,
+    /// home community of the coins: 100 coins of one community are not 100 coins of another, so
+    /// the device shows it with the amounts
+    pub coin_community: CommunityId,
     pub payments: Vec<Payment>,
     /// value that comes back to the device's own addresses
     pub change: u64,
@@ -123,9 +128,10 @@ pub enum ReviewError {
 }
 
 /// Checks a request against the device's own key. Nothing is signed.
-pub fn review(request: &SigningRequest, sk: &SpendingKey, community: Base) -> Result<Review, ReviewError> {
+pub fn review(request: &SigningRequest, sk: &SpendingKey, community: CommunityId) -> Result<Review, ReviewError> {
     let body = wire::parse_transfer_body(&request.body).map_err(ReviewError::Body)?;
-    let (_, actions) = wire::decode_shielded(&body.shielded).map_err(ReviewError::Body)?;
+    let Shielded { coin_community, actions, .. } =
+        wire::decode_shielded(&body.shielded).map_err(ReviewError::Body)?;
     if request.outputs.len() != actions.len() {
         return Err(ReviewError::WrongOutputCount(request.outputs.len()));
     }
@@ -141,7 +147,7 @@ pub fn review(request: &SigningRequest, sk: &SpendingKey, community: Base) -> Re
         // the created note: commitment, ciphertexts, memo
         let note = from_parts(
             community,
-            community,
+            coin_community,
             opening.value,
             body.created_at,
             opening.kind,
@@ -155,7 +161,7 @@ pub fn review(request: &SigningRequest, sk: &SpendingKey, community: Base) -> Re
         if note.commitment() != action.cm {
             return Err(ReviewError::CommitmentMismatch(i));
         }
-        let domain = GradidoDomain { community, coin_community: community, rho: action.nullifier };
+        let domain = GradidoDomain { community, coin_community, rho: action.nullifier };
         // with an outgoing viewing key the encryption is deterministic; the rng is never used
         let expected = encrypt(
             domain,
@@ -202,7 +208,14 @@ pub fn review(request: &SigningRequest, sk: &SpendingKey, community: Base) -> Re
     if spends == 0 {
         return Err(ReviewError::NothingToSign);
     }
-    Ok(Review { created_at: body.created_at, payments, change, sighash: body_sighash(&request.body), spends })
+    Ok(Review {
+        created_at: body.created_at,
+        coin_community,
+        payments,
+        change,
+        sighash: body_sighash(&request.body),
+        spends,
+    })
 }
 
 /// Reviews the request and, if it holds, signs every spend of this device. The signatures come
@@ -211,7 +224,7 @@ pub fn review(request: &SigningRequest, sk: &SpendingKey, community: Base) -> Re
 pub fn sign(
     request: &SigningRequest,
     sk: &SpendingKey,
-    community: Base,
+    community: CommunityId,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(Review, Vec<Signature<SpendAuth>>), ReviewError> {
     let review = review(request, sk, community)?;

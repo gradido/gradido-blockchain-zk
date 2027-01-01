@@ -20,7 +20,7 @@ fn main() {
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     let per_thread: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(4);
 
-    let f = sample::fixture::<true, true>(1_000_0000, 3 * SECONDS_PER_YEAR, None);
+    let f = sample::fixture::<true, false>(1_000_0000, 3 * SECONDS_PER_YEAR, None);
     let params: Params<vesta::Affine> = Params::new(11);
     let vk = keygen_vk(&params, &f.circuit.without_witnesses()).expect("keygen_vk");
     let pk = keygen_pk(&params, vk.clone(), &f.circuit.without_witnesses()).expect("keygen_pk");
@@ -37,7 +37,7 @@ fn main() {
     };
     println!("one proof alone (incl. one verify): {baseline:.2?}");
 
-    println!("{threads} threads x {per_thread} proofs, one action each (windowed decay, k=11)");
+    println!("{threads} threads x {per_thread} proofs, one action each (exact decay, k=11)");
     let start = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..threads {

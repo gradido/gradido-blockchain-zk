@@ -16,13 +16,15 @@
 //!   (`super::decay_chip`)
 //! * the rerandomised spend authorisation key `rk = ak + [alpha] G`, public
 //! * a dummy spend (value 0) may use any tree position: `v_old = 0 or root = anchor`
-//! * both notes belong to the public community and carry its coin
+//! * both notes belong to the public community and carry the public coin, `coin_community`; a
+//!   dummy is no exception, or it could turn value into another coin
 //!
 //! Everything the commitment binds is passed as an assigned cell, so value, timestamp and
 //! address inside the note are the very cells the decay gadget, the key derivation and the
 //! address check use. Sinsemilla is only used for the Merkle path.
 //!
-//! Public inputs per action: `[anchor, nf, rk_x, rk_y, cm_new, cv_net_x, cv_net_y, now, community]`.
+//! Public inputs per action:
+//! `[anchor, nf, rk_x, rk_y, cm_new, cv_net_x, cv_net_y, now, community, coin_community]`.
 //!
 //! Not enforced yet: the time lock of deferred notes (E8) and note expiry (E10). `kind` and
 //! `expiry_epoch` are committed and range checked, nothing more.
@@ -58,7 +60,7 @@ use pasta_curves::pallas;
 use super::decay_chip::DecayConfig;
 use super::note_chip::{NoteCells, NoteChipConfig};
 use crate::keys::FullViewingKey;
-use crate::note::Note;
+use crate::note::{CommunityId, Note};
 
 pub const MERKLE_DEPTH: usize = 32;
 /// Same as orchard's action circuit.
@@ -205,6 +207,7 @@ pub const INSTANCE_CV_X: usize = 5;
 pub const INSTANCE_CV_Y: usize = 6;
 pub const INSTANCE_NOW: usize = 7;
 pub const INSTANCE_COMMUNITY: usize = 8;
+pub const INSTANCE_COIN_COMMUNITY: usize = 9;
 
 fn low_u64(v: &Base) -> u64 {
     use ff::PrimeField;
@@ -235,8 +238,8 @@ pub struct ActionSliceConfig<const WINDOWED: bool> {
     decay: Option<DecayConfig<Lookup, WINDOWED>>,
 }
 
-/// Everything the prover knows. `community` and `now` are public inputs, so they are not
-/// witnessed; the created note takes its timestamp and `rho` from the circuit.
+/// Everything the prover knows. `community`, `coin_community` and `now` are public inputs, so they
+/// are not witnessed; the created note takes its timestamp and `rho` from the circuit.
 #[derive(Clone, Debug, Default)]
 pub struct ActionSliceCircuit<const WITH_DECAY: bool, const WINDOWED: bool> {
     // the spent note
@@ -314,9 +317,11 @@ impl<const WITH_DECAY: bool, const WINDOWED: bool> ActionSliceCircuit<WITH_DECAY
         }
     }
 
-    /// `[anchor, nf, rk_x, rk_y, cm_new, cv_net_x, cv_net_y, now, community]`
+    /// `[anchor, nf, rk_x, rk_y, cm_new, cv_net_x, cv_net_y, now, community, coin_community]`
+    #[allow(clippy::too_many_arguments)]
     pub fn instance(
-        community: Base,
+        community: CommunityId,
+        coin_community: CommunityId,
         anchor: Base,
         nullifier: Base,
         rk: pallas::Affine,
@@ -326,7 +331,18 @@ impl<const WITH_DECAY: bool, const WINDOWED: bool> ActionSliceCircuit<WITH_DECAY
     ) -> Vec<Base> {
         let (rk_x, rk_y) = native::coordinates(rk);
         let (cv_x, cv_y) = native::coordinates(cv_net);
-        vec![anchor, nullifier, rk_x, rk_y, cm_new, cv_x, cv_y, Base::from(now), community]
+        vec![
+            anchor,
+            nullifier,
+            rk_x,
+            rk_y,
+            cm_new,
+            cv_x,
+            cv_y,
+            Base::from(now),
+            community.to_base(),
+            coin_community.to_base(),
+        ]
     }
 }
 
@@ -447,8 +463,8 @@ impl<const WITH_DECAY: bool, const WINDOWED: bool> Circuit<Base> for ActionSlice
         let ecc_chip = EccChip::construct(config.ecc.clone(), CircuitVersion::AnchoredBase);
         let a = config.advices;
 
-        // public `now` and community; the notes of every action belong to this community and
-        // carry its own coin (cross community coins are not supported yet, see privacy_todo.md)
+        // public `now`, community and coin; the notes of every action belong to this community and
+        // carry this coin, both taken straight from the public input
         let now = layouter.assign_region(
             || "now",
             |mut region| region.assign_advice_from_instance(|| "now", config.primary, INSTANCE_NOW, a[0], 0),
@@ -457,6 +473,18 @@ impl<const WITH_DECAY: bool, const WINDOWED: bool> Circuit<Base> for ActionSlice
             || "community",
             |mut region| {
                 region.assign_advice_from_instance(|| "community", config.primary, INSTANCE_COMMUNITY, a[1], 0)
+            },
+        )?;
+        let coin_community = layouter.assign_region(
+            || "coin community",
+            |mut region| {
+                region.assign_advice_from_instance(
+                    || "coin community",
+                    config.primary,
+                    INSTANCE_COIN_COMMUNITY,
+                    a[4],
+                    0,
+                )
             },
         )?;
 
@@ -484,7 +512,7 @@ impl<const WITH_DECAY: bool, const WINDOWED: bool> Circuit<Base> for ActionSlice
 
         let old_note = NoteCells {
             community: community.clone(),
-            coin_community: community.clone(),
+            coin_community: coin_community.clone(),
             value: value.clone(),
             t_note: t_note.clone(),
             kind,
@@ -536,8 +564,8 @@ impl<const WITH_DECAY: bool, const WINDOWED: bool> Circuit<Base> for ActionSlice
         let new_g_d = NonIdentityPoint::new(ecc_chip.clone(), layouter.namespace(|| "new g_d"), self.new_g_d)?;
         let new_pk_d = NonIdentityPoint::new(ecc_chip.clone(), layouter.namespace(|| "new pk_d"), self.new_pk_d)?;
         let new_note = NoteCells {
-            community: community.clone(),
-            coin_community: community,
+            community,
+            coin_community,
             value: new_value.clone(),
             t_note: now.clone(),
             kind: witness_cell(&mut layouter, "new kind", a[0], self.new_kind.map(Base::from))?,
@@ -660,16 +688,18 @@ pub mod sample {
     pub struct Fixture<const WITH_DECAY: bool, const WINDOWED: bool> {
         pub circuit: ActionSliceCircuit<WITH_DECAY, WINDOWED>,
         pub instance: Vec<Base>,
-        pub community: Base,
+        pub community: CommunityId,
+        pub coin_community: CommunityId,
         pub spent: Note,
         pub created: Note,
         pub path: [Base; MERKLE_DEPTH],
         pub leaf_pos: u32,
         pub alpha: pallas::Scalar,
+        pub rcv: pallas::Scalar,
     }
 
-    /// Spends the whole note into one new note. `claimed` overrides the value the *public*
-    /// `cv_net` assumes for the spent note, to test that a prover cannot skip the decay.
+    /// Spends the whole note into one new note, with coins from another community. `claimed` overrides
+    /// the value the *public* `cv_net` assumes for the spent note, to test that a prover cannot skip the decay.
     pub fn fixture<const WITH_DECAY: bool, const WINDOWED: bool>(
         value: u64,
         age: u64,
@@ -677,10 +707,13 @@ pub mod sample {
     ) -> Fixture<WITH_DECAY, WINDOWED> {
         let mut rng = StdRng::seed_from_u64(7);
         let p = parties();
-        let community = random_base(&mut rng);
+        let mut community = CommunityId([0; 16]);
+        rng.fill_bytes(&mut community.0);
+        let mut coin_community = CommunityId([0; 16]);
+        rng.fill_bytes(&mut coin_community.0);
         let spent = from_parts(
             community,
-            community,
+            coin_community,
             value,
             NOW - age,
             NoteKind::Normal,
@@ -707,7 +740,7 @@ pub mod sample {
         };
         let created = from_parts(
             community,
-            community,
+            coin_community,
             decayed,
             NOW,
             NoteKind::Normal,
@@ -729,6 +762,7 @@ pub mod sample {
             circuit: ActionSliceCircuit::new(&spent, &p.spender, leaf_pos, path, &created, rcv, alpha),
             instance: ActionSliceCircuit::<WITH_DECAY, WINDOWED>::instance(
                 community,
+                coin_community,
                 anchor,
                 nf,
                 rk,
@@ -737,11 +771,13 @@ pub mod sample {
                 NOW,
             ),
             community,
+            coin_community,
             spent,
             created,
             path,
             leaf_pos,
             alpha,
+            rcv,
         }
     }
 }
@@ -776,29 +812,48 @@ mod tests {
         assert!(run::<true, true>(1_000_0000, 3 * decay::SECONDS_PER_YEAR, None));
     }
 
+    /// Above 10 billion GDD per note the windowed variant can be a unit off. The action accepts
+    /// what unit.c says and nothing else, even if it is only one unit more.
+    #[test]
+    fn decay_is_bit_exact_where_the_variants_differ() {
+        let mut tried = [false; 2];
+        for line in include_str!("../../test/decay_vectors.csv").lines() {
+            let v: Vec<u64> = line.split(',').map(|x| x.parse().unwrap()).collect();
+            let (value, age, exact, windowed) = (v[0], v[1], v[2], v[3]);
+            let higher = usize::from(windowed > exact);
+            if exact == windowed || age >= sample::NOW || tried[higher] {
+                continue;
+            }
+            tried[higher] = true;
+            assert!(run::<true, false>(value, age, Some(exact)));
+            assert!(!run::<true, false>(value, age, Some(windowed)));
+        }
+        assert_eq!(tried, [true; 2]);
+    }
+
     #[test]
     fn largest_value_and_oldest_note() {
-        assert!(run::<true, true>(i64::MAX as u64, 0, None));
-        assert!(run::<true, true>(i64::MAX as u64, 70 * decay::SECONDS_PER_YEAR + 12_345, None));
+        assert!(run::<true, false>(i64::MAX as u64, 0, None));
+        assert!(run::<true, false>(i64::MAX as u64, 70 * decay::SECONDS_PER_YEAR + 12_345, None));
     }
 
     /// The public cv_net claims the note did not decay; the circuit computes the decay itself.
     #[test]
     fn rejects_undecayed_value() {
         let value = 1_000_0000;
-        assert!(!run::<true, true>(value, 3 * decay::SECONDS_PER_YEAR, Some(value)));
+        assert!(!run::<true, false>(value, 3 * decay::SECONDS_PER_YEAR, Some(value)));
     }
 
     #[test]
     fn rejects_one_unit_too_much() {
         let (value, age) = (1_000_0000, 400 * 86_400);
-        assert!(!run::<true, true>(value, age, Some(decay::decay_windowed(value, age) + 1)));
+        assert!(!run::<true, false>(value, age, Some(decay::decay(value, age) + 1)));
     }
 
     /// A dummy spend of value 0 needs no real tree position: its root may differ from the anchor.
     #[test]
     fn dummy_spend_ignores_the_anchor() {
-        let mut f = fixture::<true, true>(0, 400 * 86_400, None);
+        let mut f = fixture::<true, false>(0, 400 * 86_400, None);
         f.instance[INSTANCE_ANCHOR] += Base::one();
         assert!(verifies(&f.circuit, f.instance));
     }
@@ -806,7 +861,7 @@ mod tests {
     /// ... but a real spend cannot.
     #[test]
     fn real_spend_needs_the_anchor() {
-        let mut f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let mut f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         f.instance[INSTANCE_ANCHOR] += Base::one();
         assert!(!verifies(&f.circuit, f.instance));
     }
@@ -815,7 +870,7 @@ mod tests {
     /// derived from the spender's ak.
     #[test]
     fn rejects_a_foreign_rk() {
-        let mut f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let mut f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         f.instance[INSTANCE_RK_X] += Base::one();
         assert!(!verifies(&f.circuit, f.instance));
     }
@@ -825,7 +880,7 @@ mod tests {
     #[test]
     fn rejects_commitment_with_another_value() {
         let (value, age) = (1_000_0000, 400 * 86_400);
-        let mut f = fixture::<true, true>(value, age, None);
+        let mut f = fixture::<true, false>(value, age, None);
         f.circuit.value = Value::known(value * 2);
         assert!(!verifies(&f.circuit, f.instance));
     }
@@ -833,7 +888,7 @@ mod tests {
     /// Same for the timestamp: a note cannot be made younger to escape its decay.
     #[test]
     fn rejects_younger_timestamp() {
-        let mut f = fixture::<true, true>(1_000_0000, 3 * decay::SECONDS_PER_YEAR, None);
+        let mut f = fixture::<true, false>(1_000_0000, 3 * decay::SECONDS_PER_YEAR, None);
         f.circuit.t_note = Value::known(sample::NOW);
         assert!(!verifies(&f.circuit, f.instance));
     }
@@ -843,7 +898,7 @@ mod tests {
     /// would have to be 1, and ivk is a hash of the attacker's key.
     #[test]
     fn rejects_spend_by_someone_who_knows_the_note() {
-        let f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         let attacker = SpendingKey::from_bytes([99u8; 32]).full_viewing_key();
         let pk_d = parties().spender_address.pk_d;
         for g_d in [pk_d, crate::keys::diversify_hash(&[3u8; 11]).to_affine()] {
@@ -870,7 +925,7 @@ mod tests {
     /// Another nk would give the same note a second nullifier: a double spend.
     #[test]
     fn rejects_another_nullifier_key() {
-        let f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         let mut c = f.circuit.clone();
         let nk = f.spent.rho + Base::one();
         c.nk = Value::known(nk);
@@ -883,7 +938,7 @@ mod tests {
     /// and spend without the device's signature.
     #[test]
     fn rejects_another_ak() {
-        let f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         let other = SpendingKey::from_bytes([98u8; 32]).full_viewing_key();
         let mut c = f.circuit.clone();
         c.ak = Value::known(other.ak);
@@ -898,7 +953,7 @@ mod tests {
     /// The notes belong to the community the node verifies for.
     #[test]
     fn rejects_another_community() {
-        let mut f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let mut f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         f.instance[INSTANCE_COMMUNITY] += Base::one();
         assert!(!verifies(&f.circuit, f.instance));
     }
@@ -906,15 +961,140 @@ mod tests {
     /// A dummy (value 0) can pick any tree position, but its notes are still of this community.
     #[test]
     fn dummy_cannot_change_the_community() {
-        let mut f = fixture::<true, true>(0, 400 * 86_400, None);
+        let mut f = fixture::<true, false>(0, 400 * 86_400, None);
         f.instance[INSTANCE_ANCHOR] += Base::one();
         f.instance[INSTANCE_COMMUNITY] += Base::one();
         assert!(!verifies(&f.circuit, f.instance));
     }
 
+    /// A neighbouring community: the id plus `offset`.
+    fn shifted(id: CommunityId, offset: i64) -> CommunityId {
+        CommunityId(u128::from_le_bytes(id.0).wrapping_add_signed(offset.into()).to_le_bytes())
+    }
+
+    /// What a prover publishes who spends a note of origin `old` and creates one of origin `new`,
+    /// while the public origin stays the one of the fixture. Everything else is consistent: the
+    /// spent note is in the tree, nullifier and commitment are those of the notes.
+    fn with_origins(
+        f: &sample::Fixture<true, false>,
+        old: CommunityId,
+        new: CommunityId,
+    ) -> (ActionSliceCircuit<true, false>, Vec<Base>) {
+        let (mut spent, mut created) = (f.spent, f.created);
+        spent.coin_community = old;
+        created.coin_community = new;
+        created.rho = spent.nullifier(parties().spender.nk);
+        let circuit =
+            ActionSliceCircuit::new(&spent, &parties().spender, f.leaf_pos, f.path, &created, f.rcv, f.alpha);
+        let mut instance = f.instance.clone();
+        instance[INSTANCE_ANCHOR] = native::merkle_root(spent.commitment(), f.leaf_pos, &f.path);
+        instance[INSTANCE_NF] = created.rho;
+        instance[INSTANCE_CM_NEW] = created.commitment();
+        (circuit, instance)
+    }
+
+    /// The control for the attacks below: with the right origins the same construction verifies,
+    /// for coins of another community (the fixture) and of the community itself.
+    #[test]
+    fn coins_of_any_origin_can_move() {
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
+        assert_ne!(f.community, f.coin_community);
+        let (circuit, mut instance) = with_origins(&f, f.coin_community, f.coin_community);
+        assert!(verifies(&circuit, instance.clone()));
+        instance[INSTANCE_COIN_COMMUNITY] += Base::one();
+        assert!(!verifies(&circuit, instance));
+
+        let (circuit, mut instance) = with_origins(&f, f.community, f.community);
+        instance[INSTANCE_COIN_COMMUNITY] = f.community.to_base();
+        assert!(verifies(&circuit, instance));
+    }
+
+    /// A note of another origin cannot be spent as the public one ...
+    #[test]
+    fn rejects_a_spent_note_of_another_origin() {
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
+        let other = shifted(f.coin_community, 1);
+        let (circuit, mut instance) = with_origins(&f, other, f.coin_community);
+        assert!(!verifies(&circuit, instance.clone()));
+        // ... also not with the nullifier the note would have if it were of that origin: then the
+        // commitment is not the one in the tree
+        let mut relabelled = f.spent;
+        relabelled.coin_community = f.coin_community;
+        instance[INSTANCE_NF] = relabelled.nullifier(parties().spender.nk);
+        let mut created = f.created;
+        created.rho = instance[INSTANCE_NF];
+        instance[INSTANCE_CM_NEW] = created.commitment();
+        assert!(!verifies(&circuit, instance));
+    }
+
+    /// ... and no note of another origin can be created.
+    #[test]
+    fn rejects_a_created_note_of_another_origin() {
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
+        let (circuit, instance) = with_origins(&f, f.coin_community, shifted(f.coin_community, 1));
+        assert!(!verifies(&circuit, instance));
+    }
+
+    /// A dummy is free in its tree position, not in its origin: value from a real spend in another
+    /// action would come out of it as another coin.
+    #[test]
+    fn rejects_a_dummy_of_another_origin() {
+        let f = fixture::<true, false>(0, 400 * 86_400, None);
+        let (own, other) = (f.coin_community, shifted(f.coin_community, 1));
+        for (old, new, valid) in [(own, own, true), (other, own, false), (own, other, false), (other, other, false)] {
+            let (circuit, mut instance) = with_origins(&f, old, new);
+            instance[INSTANCE_ANCHOR] += Base::one();
+            assert_eq!(verifies(&circuit, instance), valid);
+        }
+    }
+
+    /// The commitment packs fields into one element, so a field that is too wide spills into the
+    /// next one: a note of community `c + 1` has the same commitment as one of community `c` whose
+    /// `expiry` is 2^16 larger. Only the width check stops that from moving notes, and money,
+    /// between communities. The same for the coin above the timestamp.
+    #[test]
+    fn rejects_bits_shifted_into_the_next_field() {
+        let f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
+
+        // the spent note, really of the next community, claimed for this one
+        let (mut circuit, _) = with_origins(&f, f.coin_community, f.coin_community);
+        let mut spent = f.spent;
+        spent.community = shifted(f.community, 1);
+        let mut created = f.created;
+        created.rho = spent.nullifier(parties().spender.nk);
+        circuit.expiry = Value::known(spent.expiry_epoch + (1 << 16));
+        let mut instance = f.instance.clone();
+        instance[INSTANCE_ANCHOR] = native::merkle_root(spent.commitment(), f.leaf_pos, &f.path);
+        instance[INSTANCE_NF] = created.rho;
+        instance[INSTANCE_CM_NEW] = created.commitment();
+        assert!(!verifies(&circuit, instance));
+
+        // the created note, for the next community
+        let mut circuit = f.circuit.clone();
+        let mut created = f.created;
+        created.community = shifted(f.community, 1);
+        circuit.new_expiry = Value::known(created.expiry_epoch + (1 << 16));
+        let mut instance = f.instance.clone();
+        instance[INSTANCE_CM_NEW] = created.commitment();
+        assert!(!verifies(&circuit, instance));
+
+        // the spent note, really another coin, with the difference hidden in the timestamp
+        let mut circuit = f.circuit.clone();
+        let mut spent = f.spent;
+        spent.coin_community = shifted(f.coin_community, 1);
+        circuit.t_note = Value::known(spent.t_note + (1 << 40));
+        let mut created = f.created;
+        created.rho = spent.nullifier(parties().spender.nk);
+        let mut instance = f.instance.clone();
+        instance[INSTANCE_ANCHOR] = native::merkle_root(spent.commitment(), f.leaf_pos, &f.path);
+        instance[INSTANCE_NF] = created.rho;
+        instance[INSTANCE_CM_NEW] = created.commitment();
+        assert!(!verifies(&circuit, instance));
+    }
+
     #[test]
     fn rejects_kind_outside_normal_and_deferred() {
-        let mut f = fixture::<true, true>(1_000_0000, 400 * 86_400, None);
+        let mut f = fixture::<true, false>(1_000_0000, 400 * 86_400, None);
         f.circuit.new_kind = Value::known(2);
         assert!(!verifies(&f.circuit, f.instance));
     }

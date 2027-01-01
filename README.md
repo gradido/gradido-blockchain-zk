@@ -31,8 +31,8 @@ What a transfer uses today is one full shielded action with decay inside the pro
 * `note.rs` — the note of E4 with its Poseidon commitment and nullifier
 * `circuit/note_chip.rs` — the same in circuit, binding every field to the cell the rest of the
   circuit uses
-* `circuit/decay_chip.rs` — `grdd_unit_calculate_decay` from unit.c, bit for bit, and the
-  windowed variant `grdd_unit_calculate_decay_windowed`
+* `circuit/decay_chip.rs` — `grdd_unit_calculate_decay` from unit.c, bit for bit, which every
+  transfer uses; the windowed variant `grdd_unit_calculate_decay_windowed` is only measured
 * `circuit/action_slice.rs` — spend one note, create one note, with Merkle path, nullifier,
   address check, value commitment and spend authorisation
 
@@ -72,9 +72,9 @@ On this machine (Ryzen 7 5700G, release build, 16 threads):
 
 | | |
 |---|---|
-| one action, windowed decay | k = 11, 2034 / 2048 rows, prove ~400 ms, verify ~5 ms, proof 5408 B |
-| transfer with 2 actions | build and prove ~750 ms, decode and verify 8 ms, 9.9 KB on the wire |
-| transfer with 8 actions | build and prove ~2.8 s, decode and verify 21 ms, 30.4 KB on the wire |
+| one action, decay as in unit.c | k = 11, 2002 / 2048 rows, prove ~430 ms, verify ~6 ms, proof 5376 B |
+| transfer with 2 actions | build and prove ~650 ms, decode and verify 7 ms, 9.8 KB on the wire |
+| transfer with 8 actions | build and prove ~2.2 s, decode and verify 14 ms, 30.4 KB on the wire |
 | keygen | ~1 s once per process (the fixed base tables are constants) |
 
 Details in the sections below. The skeleton circuit (`examples/timing.rs`) proved in ~130 ms
@@ -129,7 +129,8 @@ One shielded action, spend one note and create one, built from the Orchard gadge
 * **nullifier** `Poseidon(nk, rho, cm)`
 * **address**: `pk_d = [ivk] g_d`, a variable base multiplication; `g_d` and `pk_d` both go into
   the commitment
-* **community**: public input, both notes belong to it and carry its coin
+* **community** and **origin of the coins** (`coin_community`): public inputs; both notes belong to
+  the community and carry that coin, dummies included, so no coin can turn into another
 * **created note**: its value is the spent value decayed to `now`, its timestamp is the public
   `now`, and its `rho` is the nullifier just derived — all as the same cells, so nothing can
   drift apart
@@ -141,12 +142,18 @@ Sinsemilla hashes a bit string, so every field of a note has to be decomposed an
 canonicity before it can be tied to the cells the rest of the circuit uses. That is what
 orchard's 2000 line NoteCommit chip does. Poseidon takes field elements as they are: the cell
 that carries the value into the decay gadget *is* the cell inside the commitment. A Poseidon
-hash costs 42 rows per two absorbed elements, so the twelve element commitment is 252 rows —
-the same order as the Sinsemilla version, without the canonicity machinery.
+hash costs 42 rows per two absorbed elements, so the ten element commitment is 210 rows —
+less than the Sinsemilla version, without the canonicity machinery.
+
+The two community ids are packed above other fields (`value | t_note | coin_community` and
+`kind | expiry | community`), which saves a hash round per note. That is only sound if every part
+keeps its width: the circuit checks the lower ones, and the ids are public 16-byte UUIDs
+(`CommunityId`), so a wider one cannot even be written down.
 
 The tests in `action_slice.rs` attack this binding directly: another value or timestamp for the
 decay, spending a known note with one's own key (`g_d := pk_d`), another `nk` for a second
-nullifier, another `ak`, another community.
+nullifier, another `ak`, another community, another origin of the spent, the created or a dummy note,
+bits shifted from one packed field into the next.
 
 ```sh
 cargo run --release --example action_timing
@@ -154,16 +161,16 @@ cargo run --release --example action_timing
 
 | | k | rows used | prove | verify | proof |
 |---|---|---|---|---|---|
-| without decay | 11 | 2029 / 2048 | 387 ms | 4.7 ms | 4928 B |
-| exact decay (unit.c bit chain) | 12 | 2054 / 4096 | 679 ms | 7.2 ms | 5440 B |
-| windowed decay | 11 | 2034 / 2048 | 396 ms | 4.8 ms | 5408 B |
+| without decay | 11 | 1949 / 2048 | 422 ms | 5.0 ms | 4928 B |
+| exact decay (unit.c bit chain), **used in transfers** | 11 | 2002 / 2048 | 430 ms | 6.4 ms | 5376 B |
+| windowed decay | 11 | 1954 / 2048 | 410 ms | 5.1 ms | 5408 B |
 
-Measured after the security review (key derivation, `g_d` in the commitment, exact remainders).
-The windowed chain still fits into k = 11, but with **14 rows to spare**; the bit chain no
-longer does. The time lock of E8 and the expiry of E10 will need rows, so expect k = 12 (about
-twice the proving time) once they are in, unless the layout gets tighter.
+halo2 reserves 6 of the
+2048 rows for blinding, so 2042 are usable and the bit chain leaves **40 rows to spare**, the
+windowed one 88. The time lock of E8 and the expiry of E10 will need rows; whether they fit is not
+measured. Beyond that comes k = 12, about twice the proving time.
 
-### What the windowed decay changes (`decay::decay_windowed`, `grdd_unit_calculate_decay_windowed`)
+### What the windowed decay would change (`decay::decay_windowed`, `grdd_unit_calculate_decay_windowed`)
 
 The 25 bits of the sub-year remainder are grouped into five 5-bit windows, one table lookup and
 one multiplication per window instead of one per bit. The window factors come from the same
@@ -175,6 +182,7 @@ Fewer truncations mean it is not bit-identical to the bit chain: 89 of the 4252 
 52 of them one unit higher, 37 one or two units lower, and **all of them above 10 billion GDD on
 a single note**. Below that the two agree exactly. Against a 60-digit reference both stay
 slightly under the exact `value * 2^(-duration/year)`; the windowed one is marginally closer.
+Transfers use the bit chain, so that proof, node and database agree to the last unit at any amount.
 
 ## A shielded transfer (`bundle.rs`, `wire.rs`)
 
@@ -182,8 +190,13 @@ A bundle has 2 actions (payments) or 8 (merging many small notes), each spending
 creating one; `build` takes the smallest size that fits. What is missing is filled with dummy
 notes of value 0, and both sides are shuffled, so from outside only the size shows. No other number of actions is accepted,
 and each size has one exact proof size (`proof_size`). All actions share one proof. Each action
-publishes `cv_net = [decayed(v_old) - v_new] V + [rcv] R`, and the binding signature under the sum of all `rcv` shows that they add up to zero — the
-values balance across actions without any amount becoming visible.
+publishes `cv_net = [decayed(v_old) - v_new] V + [rcv] R`, and the binding signature under the sum
+of all `rcv` shows that they add up to zero — the values balance across actions without any amount becoming visible.
+
+Coins keep their origin: a coin of community A can lie in community B and stays an A coin there.
+The origin is one visible field of the bundle (`coin_community`, 16-byte UUID, always written out), the same for
+all its actions, so whoever pays with coins of several origins needs one transfer per origin.
+Which coin moves is public, how much is not. Creations always make coins of the community itself.
 
 The API follows the custody split of E5:
 
@@ -202,15 +215,15 @@ Ryzen 7 5700G, desktop in normal use, median of 3:
 
 | | 2 actions | 8 actions |
 |---|---|---|
-| build and prove, 16 threads | 0.76 s | 2.76 s |
-| build and prove, 4 threads | 1.13 s | 3.94 s |
-| build and prove, 1 thread | 3.61 s | 12.09 s |
-| decode and verify, 16 / 4 / 1 threads | 8 / 12 / 35 ms | 21 / 22 / 67 ms |
-| proof | 7936 B | 23104 B |
-| `ShieldedBundle` + `ShieldedAuthorization` | 1714 + 8137 B = 9.9 KB | 6742 + 23702 B = 30.4 KB |
+| build and prove, 16 threads | 0.65 s | 2.21 s |
+| build and prove, 4 threads | 1.05 s | 3.66 s |
+| build and prove, 1 thread | 3.47 s | 11.65 s |
+| decode and verify, 16 / 4 / 1 threads | 7 / 11 / 35 ms | 14 / 22 / 62 ms |
+| proof | 7904 B | 23072 B |
+| `ShieldedBundle` + `ShieldedAuthorization` | 1732 + 8105 B = 9.8 KB | 6760 + 23670 B = 30.4 KB |
 | peak memory of the process | 116 MB | 254 MB |
 
-Keygen takes 1.0 / 1.3 / 2.6 s with 16 / 4 / 1 threads, once per process; both sizes share the keys.
+Keygen takes 1.0 / 1.2 / 2.6 s with 16 / 4 / 1 threads, once per process; both sizes share the keys.
 The design estimate in `privacy_todo.md` of about 5 KB per transaction assumed one action.
 
 `tests_bundle.rs` walks through it: Alice pays Bob with change, Bob's wallet follows the tree
@@ -240,7 +253,7 @@ server  build(.., Some(fvk.ovk), ..)             proof and ciphertexts, with the
 server  body = TransactionBody { created_at, shielded_transfer: unauthorized.shielded_bytes() }
 server  request = unauthorized.signing_request(body)       body + note openings + alphas
 device  (review, sigs) = signer::sign(&request, &sk, community, rng)
-device  shows review.payments / review.change, sends sigs only after the owner agrees
+device  shows review.coin_community / .payments / .change, sends sigs only after the owner agrees
 server  unauthorized.authorize(&body_sighash(&body), sigs, rng)
 node    grdzk_bundle_verify(.., grdzk_body_sighash(body), ..)
 ```
@@ -268,9 +281,9 @@ viewingKey(spendingKey): Uint8Array                                   // 128 byt
 address(spendingKey, diversifier, communityId): string                // "gdd1..."
 creationAddress(spendingKey, year, month, communityId): string
 decodeAddress(text): { raw, communityId }
-reviewSigningRequest(spendingKey, community, communityId, request): Review
-signSigningRequest(spendingKey, community, communityId, request): { review, signatures }
-// Review = { createdAt, payments: [{ address, value, kind, memo, freeMemo }], change, spends, sighash }
+reviewSigningRequest(spendingKey, communityId, request): Review
+signSigningRequest(spendingKey, communityId, request): { review, signatures }
+// Review = { createdAt, coinCommunity, payments: [{ address, value, kind, memo, freeMemo }], change, spends, sighash }
 ```
 
 Every check that fails throws an `Error` with the reason (`CommitmentMismatch(0)`, …). Storing
@@ -319,7 +332,7 @@ A review of the circuit, the protocol layer and the C boundary found, and this v
 |---|---|---|
 | critical | the decay chip witnessed its own `value` and `t_note`, unconnected to the note: any note could be spent as a much larger, undecayed value | the chip copies the committed cells |
 | critical | `ivk`, `nk`, `ak` and `g_d` were free witnesses: whoever knew a note (every sender, everybody for creations) could spend it with `g_d := pk_d, ivk := 1`, and the owner could nullify a note many times | `ivk = Poseidon(ak_x, nk, rivk)` in circuit, `g_d` in the commitment |
-| critical | `community`/`coin_community` were free, so a dummy action could turn value into another coin | community is a public input, both notes carry its coin |
+| critical | `community`/`coin_community` were free, so a dummy action could turn value into another coin | community and the coin's origin are public inputs, one for the whole bundle, and both notes are bound to them |
 | high | the tree recomputed empty subtree roots on every call, ~46 ms per root | table of empty roots |
 | high | the authorisation bytes were malleable: trailing proof bytes, unknown and repeated fields all verified; prost and pbtools read repeated sub-messages differently | fixed proof size, canonical encoding required, the ABI returns the proven anchor, nullifiers and commitments |
 | medium | division remainders of the decay were checked to 70 bits instead of 64, letting a prover lower the result | exact 64 bit checks |
@@ -332,14 +345,15 @@ Not fixed, because they are design decisions or missing features rather than bug
   unit.c does. A note returns unchanged while `value * ln 2 * age / year < 0.5` units: 100 GDD
   re-sent every 20 s, or 1 GDD every 38 minutes, never decays. Accepted for unit.c compatibility.
 * **E8 time lock and E10 expiry** are not in the circuit; `kind` and `expiry_epoch` are only
-  committed. Cross community coins are not possible yet.
+  committed. Coins of other communities can be held and paid with, but there is no transfer that
+  brings them across yet (`cross_community_cv`).
 * The legacy skeleton ABI (`grdzk_prove`/`grdzk_verify`) proves nothing about notes; it is marked
   as such in the header.
 
 ## Threads, and proving in the browser
 
-All numbers above use 16 threads. Proving one action (windowed decay, k = 11) scales like this
-on this machine (Ryzen 7 5700G):
+All numbers above use 16 threads. Proving one action (k = 11) scaled like this
+with the windowed decay, which costs about the same, on this machine (Ryzen 7 5700G):
 
 | threads | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
@@ -392,7 +406,7 @@ proves and the device only signs 32 bytes.
 
 ```sh
 cargo build --release      # produces target/release/libgradido_blockchain_zk.{a,so}
-cargo test --release       # 113 tests, about half a minute; debug builds are much slower
+cargo test --release       # 127 tests, about half a minute; debug builds are much slower
 cargo test --release -- --ignored   # all 4252 unit.c vectors through both chains
 cargo run --release --example timing
 ```
@@ -420,8 +434,8 @@ That is the skeleton. For the node the ABI has what a shielded transfer needs:
 ```c
 grdzk_bundle_init();                /* keygen, ~1 s */
 
-/* sighash = hash of body_bytes, community = 32 byte field element, now = created_at */
-uint8_t effects[GRDZK_BUNDLE_MAX_EFFECTS_SIZE];   /* anchor | nf_0 | cm_0 | nf_1 | cm_1 | ... */
+/* sighash = hash of body_bytes, community = its 16 byte UUID, now = created_at */
+uint8_t effects[GRDZK_BUNDLE_MAX_EFFECTS_SIZE];   /* anchor | coin_community | nf_0 | cm_0 | ... */
 size_t actions;                                   /* 2 or 8: that many nf/cm pairs are valid */
 int32_t rc = grdzk_bundle_verify(shielded, shielded_len, auth, auth_len,
                                  community, created_at, sighash,

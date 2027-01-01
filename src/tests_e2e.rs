@@ -18,7 +18,7 @@ use rand::{rngs::StdRng, SeedableRng};
 
 use crate::circuit::action_slice::{native, sample, ActionSliceCircuit, K, MERKLE_DEPTH};
 use crate::keys::SpendingKey;
-use crate::note::{from_parts, NoteKind, RandomSeed};
+use crate::note::{from_parts, CommunityId, NoteKind, RandomSeed};
 use crate::note_encryption::{decrypt, encrypt, GradidoDomain, NoteWithSeed};
 use crate::{address, decay, memo, signature};
 
@@ -31,7 +31,7 @@ const VALUE: u64 = 1_000_0000; // 1000 GDD
 #[test]
 fn a_transfer_end_to_end() {
     let mut rng = StdRng::seed_from_u64(2026);
-    let community = Base::from(7);
+    let community = CommunityId([0xcd; 16]);
 
     // --- the two sides
     let spender = SpendingKey::from_bytes([21u8; 32]);
@@ -74,7 +74,7 @@ fn a_transfer_end_to_end() {
     let anchor = native::merkle_root(cm_old, leaf_pos, &path);
 
     // --- the note the recipient gets: the decayed value, dated now, rho = the nullifier
-    let value_now = decay::decay_windowed(VALUE, AGE);
+    let value_now = decay::decay(VALUE, AGE);
     assert!(value_now < VALUE, "400 days of decay have to cost something");
 
     let memo_text = memo::pad(b"Danke fuer die Gartenarbeit").unwrap();
@@ -102,12 +102,12 @@ fn a_transfer_end_to_end() {
     // --- the proof
     let alpha = pallas::Scalar::random(&mut rng);
     let rcv = pallas::Scalar::random(&mut rng);
-    let circuit = ActionSliceCircuit::<true, true>::new(&old, &spender_fvk, leaf_pos, path, &new, rcv, alpha);
+    let circuit = ActionSliceCircuit::<true, false>::new(&old, &spender_fvk, leaf_pos, path, &new, rcv, alpha);
     // the action exposes rk and the net value commitment; a full transfer nets to zero
     let rk_point = (pallas::Point::from(spender_fvk.ak) + signature::spend_auth_base() * alpha).to_affine();
     let cv_net = signature::value_commitment(value_now as i128 - new.value as i128, rcv);
     let instance =
-        ActionSliceCircuit::<true, true>::instance(community, anchor, nf, rk_point, cm_new, cv_net.to_affine(), NOW);
+        ActionSliceCircuit::<true, false>::instance(community, community, anchor, nf, rk_point, cm_new, cv_net.to_affine(), NOW);
 
     let params: Params<vesta::Affine> = Params::new(K);
     let vk = keygen_vk(&params, &circuit.without_witnesses()).expect("keygen_vk");
@@ -176,6 +176,6 @@ fn a_transfer_end_to_end() {
 /// The same transfer, but the spender claims the value did not decay.
 #[test]
 fn a_transfer_that_skips_the_decay_is_rejected() {
-    let f = sample::fixture::<true, true>(VALUE, AGE, Some(VALUE));
+    let f = sample::fixture::<true, false>(VALUE, AGE, Some(VALUE));
     assert!(MockProver::run(K, &f.circuit, vec![f.instance]).unwrap().verify().is_err());
 }

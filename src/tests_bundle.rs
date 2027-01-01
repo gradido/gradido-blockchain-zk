@@ -9,7 +9,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use crate::bundle::{build, proof_size, sign_spend, BuildError, Bundle, Ledger, OutputInfo, SpendInfo, VerifyError};
 use crate::decay;
 use crate::keys::{FullViewingKey, SpendingKey};
-use crate::note::{from_parts, NoteKind, RandomSeed};
+use crate::note::{from_parts, CommunityId, NoteKind, RandomSeed};
 use crate::note_encryption::{decrypt, GradidoDomain, NoteWithSeed};
 use crate::tree::CommitmentTree;
 
@@ -18,6 +18,10 @@ type Base = pallas::Base;
 const COMMUNITY: u64 = 7;
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
+
+fn community_id(n: u64) -> CommunityId {
+    CommunityId(u128::from(n).to_le_bytes())
+}
 
 struct Wallet {
     sk: SpendingKey,
@@ -69,15 +73,26 @@ fn ledger_with_notes(
     age: u64,
     rng: &mut StdRng,
 ) -> (Ledger, WalletTree, Vec<SpendInfo>) {
-    let community = Base::from(COMMUNITY);
+    let coins: Vec<_> = values.iter().map(|v| (COMMUNITY, *v)).collect();
+    ledger_with_coins(owner, &coins, age, rng)
+}
+
+/// The same with an origin for every note.
+fn ledger_with_coins(
+    owner: &Wallet,
+    coins: &[(u64, u64)],
+    age: u64,
+    rng: &mut StdRng,
+) -> (Ledger, WalletTree, Vec<SpendInfo>) {
+    let community = community_id(COMMUNITY);
     let mut ledger = Ledger::new();
     let mut wallet_tree = WalletTree::new();
     let mut notes = Vec::new();
-    for value in values {
+    for (coin_community, value) in coins {
         let rseed = RandomSeed::random(rng);
         let note = from_parts(
             community,
-            community,
+            community_id(*coin_community),
             *value,
             NOW - age,
             NoteKind::Normal,
@@ -127,7 +142,7 @@ fn find_notes(bundle: &Bundle, fvk: &FullViewingKey) -> Vec<(usize, NoteWithSeed
         .filter_map(|(i, action)| {
             let domain = GradidoDomain {
                 community: bundle.community,
-                coin_community: bundle.community,
+                coin_community: bundle.coin_community,
                 rho: action.nullifier,
             };
             decrypt(&domain, fvk.ivk, &action.encrypted)
@@ -146,7 +161,7 @@ fn pay_with_change_then_the_recipient_spends_it() {
 
     // Alice's note of 1000 GDD is 400 days old
     let (mut ledger, mut bob_tree, alice_note) = ledger_with_note(&alice, 1_000_0000, 400 * DAY, &mut rng);
-    let spendable = decay::decay_windowed(1_000_0000, 400 * DAY);
+    let spendable = decay::decay(1_000_0000, 400 * DAY);
 
     // she pays Bob 300 GDD and keeps the rest
     let payment = 300_0000;
@@ -156,7 +171,9 @@ fn pay_with_change_then_the_recipient_spends_it() {
     ];
     let anchor = ledger.tree.root();
     let unauthorized = build(
-        Base::from(COMMUNITY),
+        community_id(COMMUNITY),
+
+        community_id(COMMUNITY),
         anchor,
         NOW,
         vec![alice_note],
@@ -190,9 +207,11 @@ fn pay_with_change_then_the_recipient_spends_it() {
         position: bob_position,
         path: bob_tree.tree.witness((bob_position as u64).into()).unwrap(),
     };
-    let worth = decay::decay_windowed(payment, 30 * DAY);
+    let worth = decay::decay(payment, 30 * DAY);
     let unauthorized = build(
-        Base::from(COMMUNITY),
+        community_id(COMMUNITY),
+
+        community_id(COMMUNITY),
         ledger.tree.root(),
         later,
         vec![bob_spend],
@@ -214,9 +233,11 @@ fn the_same_bundle_twice_is_a_double_spend() {
     let alice = Wallet::new(1);
     let bob = Wallet::new(2);
     let (mut ledger, _, note) = ledger_with_note(&alice, 500_0000, 10 * DAY, &mut rng);
-    let value = decay::decay_windowed(500_0000, 10 * DAY);
+    let value = decay::decay(500_0000, 10 * DAY);
     let unauthorized = build(
-        Base::from(COMMUNITY),
+        community_id(COMMUNITY),
+
+        community_id(COMMUNITY),
         ledger.tree.root(),
         NOW,
         vec![note],
@@ -238,7 +259,9 @@ fn building_refuses_what_does_not_balance() {
     let (ledger, _, note) = ledger_with_note(&alice, 500_0000, 10 * DAY, &mut rng);
     // the full nominal value, ignoring 10 days of decay
     let result = build(
-        Base::from(COMMUNITY),
+        community_id(COMMUNITY),
+
+        community_id(COMMUNITY),
         ledger.tree.root(),
         NOW,
         vec![note],
@@ -254,9 +277,11 @@ fn valid_bundle(rng: &mut StdRng) -> (Ledger, Bundle, Wallet) {
     let alice = Wallet::new(1);
     let bob = Wallet::new(2);
     let (ledger, _, note) = ledger_with_note(&alice, 800_0000, 100 * DAY, rng);
-    let value = decay::decay_windowed(800_0000, 100 * DAY);
+    let value = decay::decay(800_0000, 100 * DAY);
     let unauthorized = build(
-        Base::from(COMMUNITY),
+        community_id(COMMUNITY),
+
+        community_id(COMMUNITY),
         ledger.tree.root(),
         NOW,
         vec![note],
@@ -296,7 +321,7 @@ fn a_bundle_of_another_community_is_rejected() {
     let mut rng = StdRng::seed_from_u64(87);
     let (ledger, mut bundle, _) = valid_bundle(&mut rng);
     let sighash = bundle.sighash();
-    bundle.community += Base::one();
+    bundle.community = community_id(COMMUNITY + 1);
     assert_eq!(ledger.verify(&bundle, &sighash), Err(VerifyError::Proof));
 }
 
@@ -309,8 +334,8 @@ fn authorize_checks_the_device_signatures() {
     let mallory = SpendingKey::from_bytes([66u8; 32]);
     let build_one = |rng: &mut StdRng| {
         let (ledger, _, note) = ledger_with_note(&alice, 800_0000, 100 * DAY, rng);
-        let value = decay::decay_windowed(800_0000, 100 * DAY);
-        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, vec![note],
+        let value = decay::decay(800_0000, 100 * DAY);
+        build(community_id(COMMUNITY), community_id(COMMUNITY), ledger.tree.root(), NOW, vec![note],
             vec![OutputInfo::new(alice.fvk.address([2u8; 11]), value)], None, rng).unwrap()
     };
 
@@ -386,10 +411,10 @@ fn a_changed_ciphertext_invalidates_the_signatures() {
 fn merge(values: &[u64], rng: &mut StdRng) -> (Ledger, WalletTree, Bundle, Wallet) {
     let alice = Wallet::new(1);
     let (ledger, tree, spends) = ledger_with_notes(&alice, values, 10 * DAY, rng);
-    let total = values.iter().map(|v| decay::decay_windowed(*v, 10 * DAY)).sum();
+    let total = values.iter().map(|v| decay::decay(*v, 10 * DAY)).sum();
     let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), total)];
     let unauthorized =
-        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, Some(alice.fvk.ovk), rng).unwrap();
+        build(community_id(COMMUNITY), community_id(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, Some(alice.fvk.ovk), rng).unwrap();
     let bundle = sign_and_authorize(unauthorized, &alice, rng);
     (ledger, tree, bundle, alice)
 }
@@ -409,7 +434,7 @@ fn eight_notes_merge_into_one_that_can_be_spent() {
 
     let merged = find_notes(&bundle, &alice.fvk);
     assert_eq!(merged.len(), 1);
-    let worth: u64 = SMALL_NOTES.iter().map(|v| decay::decay_windowed(*v, 10 * DAY)).sum();
+    let worth: u64 = SMALL_NOTES.iter().map(|v| decay::decay(*v, 10 * DAY)).sum();
     assert_eq!(merged[0].1.note.value, worth);
 
     let cms: Vec<Base> = bundle.actions.iter().map(|a| a.cm).collect();
@@ -422,7 +447,7 @@ fn eight_notes_merge_into_one_that_can_be_spent() {
     };
     let to_bob = vec![OutputInfo::new(Wallet::new(2).fvk.address([1u8; 11]), worth)];
     let payment =
-        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, vec![spend], to_bob, None, &mut rng).unwrap();
+        build(community_id(COMMUNITY), community_id(COMMUNITY), ledger.tree.root(), NOW, vec![spend], to_bob, None, &mut rng).unwrap();
     let payment = sign_and_authorize(payment, &alice, &mut rng);
     assert_eq!(payment.actions.len(), 2, "a payment that fits takes the small size");
     assert_eq!(ledger.apply(&payment, &payment.sighash()), Ok(()));
@@ -440,7 +465,7 @@ fn build_takes_the_smallest_size_that_fits() {
     let (ledger, _, spends) = ledger_with_notes(&alice, &[1_0000; 9], 0, &mut rng);
     let mut refused = |spends, outputs: usize| {
         let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), 1_0000); outputs];
-        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).err()
+        build(community_id(COMMUNITY), community_id(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).err()
     };
     assert_eq!(refused(spends, 9), Some(BuildError::TooManySpends));
     assert_eq!(refused(vec![], 9), Some(BuildError::TooManyOutputs));
@@ -454,7 +479,7 @@ fn spends_and_outputs_are_shuffled() {
     let (ledger, _, spends) = ledger_with_notes(&alice, &[1_0000, 2_0000, 3_0000, 4_0000], 0, &mut rng);
     let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), 2_5000); 4];
     let unauthorized =
-        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).unwrap();
+        build(community_id(COMMUNITY), community_id(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).unwrap();
     assert_ne!(unauthorized.real_spends(), [0, 1, 2, 3]);
     let bundle = sign_and_authorize(unauthorized, &alice, &mut rng);
     let found = find_notes(&bundle, &alice.fvk);
@@ -474,7 +499,7 @@ fn other_action_counts_are_rejected() {
         other.actions = bundle.actions.iter().cycle().take(count).cloned().collect();
         other.spend_auth_sigs = bundle.spend_auth_sigs.iter().cycle().take(count).copied().collect();
         // the length the proof of that many actions would have
-        other.proof.resize((7936 + 2528 * count).saturating_sub(2 * 2528), 0);
+        other.proof.resize((7904 + 2528 * count).saturating_sub(2 * 2528), 0);
         assert_eq!(ledger.verify(&other, &other.sighash()), Err(VerifyError::WrongActionCount), "{count}");
         let (shielded, auth) = to_wire(&other);
         assert_eq!(
@@ -525,10 +550,10 @@ fn a_note_spent_twice_within_a_bundle_is_rejected() {
     let alice = Wallet::new(1);
     let (ledger, _, mut spends) = ledger_with_notes(&alice, &SMALL_NOTES[..7], 10 * DAY, &mut rng);
     spends.push(spends[2].clone());
-    let total = spends.iter().map(|s| decay::decay_windowed(s.note.note.value, 10 * DAY)).sum();
+    let total = spends.iter().map(|s| decay::decay(s.note.note.value, 10 * DAY)).sum();
     let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), total)];
     let unauthorized =
-        build(Base::from(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).unwrap();
+        build(community_id(COMMUNITY), community_id(COMMUNITY), ledger.tree.root(), NOW, spends, outputs, None, &mut rng).unwrap();
     let bundle = sign_and_authorize(unauthorized, &alice, &mut rng);
     let distinct: std::collections::HashSet<_> = bundle.nullifiers().iter().map(|n| format!("{n:?}")).collect();
     assert_eq!(distinct.len(), 7);
@@ -539,7 +564,6 @@ fn a_note_spent_twice_within_a_bundle_is_rejected() {
 /// Calls the C ABI with a buffer said to be `size` bytes (at most the real one) and returns the
 /// code, the number of actions and the whole buffer, which starts out as 0xaa.
 fn ffi_verify(bundle: &Bundle, size: usize) -> (i32, usize, Vec<u8>) {
-    use ff::PrimeField;
     let (body, auth) = crate::wire::encode(bundle);
     let mut effects = vec![0xaa; crate::ffi::GRDZK_BUNDLE_MAX_EFFECTS_SIZE + 64];
     let mut actions = 99;
@@ -549,7 +573,7 @@ fn ffi_verify(bundle: &Bundle, size: usize) -> (i32, usize, Vec<u8>) {
             body.len(),
             auth.as_ptr(),
             auth.len(),
-            bundle.community.to_repr().as_ptr(),
+            bundle.community.0.as_ptr(),
             bundle.now,
             bundle.sighash().as_ptr(),
             effects.as_mut_ptr(),
@@ -568,11 +592,12 @@ fn the_c_abi_respects_the_callers_buffer() {
     let mut rng = StdRng::seed_from_u64(105);
     for count in [2usize, 8] {
         let (_, _, bundle, _) = merge(&SMALL_NOTES[..count], &mut rng);
-        let needed = 32 + 64 * count;
+        let needed = 48 + 64 * count;
         for size in [needed, GRDZK_BUNDLE_MAX_EFFECTS_SIZE] {
             let (rc, actions, effects) = ffi_verify(&bundle, size);
             assert_eq!((rc, actions), (GRDZK_OK, count));
             let mut expected = bundle.anchor.to_repr().to_vec();
+            expected.extend(bundle.coin_community.0);
             for a in &bundle.actions {
                 expected.extend(a.nullifier.to_repr());
                 expected.extend(a.cm.to_repr());
@@ -589,6 +614,160 @@ fn the_c_abi_respects_the_callers_buffer() {
         broken.proof[100] ^= 1;
         let (rc, actions, effects) = ffi_verify(&broken, needed);
         assert!(rc != GRDZK_OK && actions == 0 && effects.iter().all(|b| *b == 0xaa));
+    }
+}
+
+// ------------------------------------------------------------------------------ origin of the coins
+
+const FOREIGN: u64 = 8;
+
+/// A coin of another community moves like any other and stays what it is.
+#[test]
+fn a_foreign_coin_keeps_its_origin() {
+    let mut rng = StdRng::seed_from_u64(110);
+    let (alice, bob) = (Wallet::new(1), Wallet::new(2));
+    let (community, foreign) = (community_id(COMMUNITY), community_id(FOREIGN));
+    let (mut ledger, mut tree, spends) = ledger_with_coins(&alice, &[(FOREIGN, 100_0000)], 10 * DAY, &mut rng);
+    let worth = decay::decay(100_0000, 10 * DAY);
+    let to = |who: &Wallet| vec![OutputInfo::new(who.fvk.address([1u8; 11]), worth)];
+
+    let anchor = ledger.tree.root();
+    let as_own = build(community, community, anchor, NOW, spends.clone(), to(&bob), None, &mut rng);
+    assert_eq!(as_own.err(), Some(BuildError::WrongCoinCommunity));
+
+    let unauthorized = build(community, foreign, anchor, NOW, spends, to(&bob), None, &mut rng).unwrap();
+    let bundle = sign_and_authorize(unauthorized, &alice, &mut rng);
+    let (body, auth) = crate::wire::encode(&bundle);
+    let bundle = crate::wire::decode(&body, &auth, community, NOW).unwrap();
+    assert_eq!(bundle.coin_community, foreign);
+    assert_eq!(ledger.apply(&bundle, &bundle.sighash()), Ok(()));
+
+    let found = find_notes(&bundle, &bob.fvk);
+    assert_eq!(found[0].1.note.coin_community, foreign);
+
+    // and Bob can pass it on
+    let cms: Vec<Base> = bundle.actions.iter().map(|a| a.cm).collect();
+    let position = tree.follow(&cms, &[found[0].0])[0];
+    let spend = SpendInfo {
+        fvk: bob.fvk,
+        note: found[0].1,
+        position,
+        path: tree.tree.witness((position as u64).into()).unwrap(),
+    };
+    let next = build(community, foreign, ledger.tree.root(), NOW, vec![spend], to(&alice), None, &mut rng).unwrap();
+    let next = sign_and_authorize(next, &bob, &mut rng);
+    assert_eq!(ledger.apply(&next, &next.sighash()), Ok(()));
+}
+
+#[test]
+fn build_refuses_coins_of_different_origin() {
+    let mut rng = StdRng::seed_from_u64(111);
+    let alice = Wallet::new(1);
+    let (ledger, _, spends) =
+        ledger_with_coins(&alice, &[(COMMUNITY, 1_0000), (FOREIGN, 1_0000)], 0, &mut rng);
+    for coin in [COMMUNITY, FOREIGN] {
+        let outputs = vec![OutputInfo::new(alice.fvk.address([2u8; 11]), 2_0000)];
+        let result = build(community_id(COMMUNITY), community_id(coin), ledger.tree.root(), NOW, spends.clone(),
+            outputs, None, &mut rng);
+        assert_eq!(result.err(), Some(BuildError::WrongCoinCommunity));
+    }
+}
+
+/// Relabelling a finished transfer fails at the signatures, which cover the origin, and, signed
+/// again, at the proof.
+#[test]
+fn the_origin_of_a_bundle_cannot_be_changed() {
+    let mut rng = StdRng::seed_from_u64(112);
+    let (ledger, mut bundle, _) = valid_bundle(&mut rng);
+    let signed_over = bundle.sighash();
+    bundle.coin_community = community_id(FOREIGN);
+    assert_ne!(bundle.sighash(), signed_over);
+    assert!(matches!(ledger.verify(&bundle, &bundle.sighash()), Err(VerifyError::SpendAuth(_))));
+    assert_eq!(ledger.verify(&bundle, &signed_over), Err(VerifyError::Proof));
+}
+
+/// The attack the public origin exists for, with a real proof: one action spends a real note of
+/// this community and creates nothing, the other spends a dummy of a foreign coin and creates a
+/// note of that coin with the value. Each action is valid for its own origin and the values
+/// balance, so only the one origin for the whole bundle stops it.
+#[test]
+fn actions_of_different_origin_do_not_make_a_bundle() {
+    use crate::bundle::{setup, Action, ActionCircuit};
+    use crate::circuit::action_slice::INSTANCE_COIN_COMMUNITY;
+    use crate::note_encryption::encrypt;
+    use crate::signature;
+    use halo2_proofs::plonk::{create_proof, verify_proof, SingleVerifier};
+    use halo2_proofs::transcript::{Blake2bRead, Blake2bWrite, Challenge255};
+    use pasta_curves::vesta;
+
+    let mut rng = StdRng::seed_from_u64(113);
+    let alice = Wallet::new(1);
+    let (community, foreign) = (community_id(COMMUNITY), community_id(FOREIGN));
+    let (ledger, _, mut spends) =
+        ledger_with_coins(&alice, &[(COMMUNITY, 100_0000), (FOREIGN, 0)], 0, &mut rng);
+    let anchor = ledger.tree.root();
+    let dummy = spends.pop().unwrap();
+    let real = spends.pop().unwrap();
+
+    let (mut circuits, mut instances, mut actions, mut alphas, mut rcvs) = (vec![], vec![], vec![], vec![], vec![]);
+    for (spend, coin, created) in [(real, community, 0), (dummy, foreign, 100_0000u64)] {
+        let old = spend.note.note;
+        let nf = old.nullifier(alice.fvk.nk);
+        let rseed = RandomSeed::random(&mut rng);
+        let new = from_parts(community, coin, created, NOW, NoteKind::Normal, 0, &alice.fvk.address([2u8; 11]), nf,
+            Base::zero(), rseed).unwrap();
+        let (alpha, rcv) = (pallas::Scalar::random(&mut rng), pallas::Scalar::random(&mut rng));
+        let rk = (pallas::Point::from(alice.fvk.ak) + signature::spend_auth_base() * alpha).to_affine();
+        let cv = signature::value_commitment(old.value as i128 - created as i128, rcv);
+        circuits.push(ActionCircuit::new(&old, &alice.fvk, spend.position, spend.path, &new, rcv, alpha));
+        instances.push(ActionCircuit::instance(community, coin, anchor, nf, rk, new.commitment(), cv.to_affine(), NOW));
+        let domain = GradidoDomain { community, coin_community: coin, rho: nf };
+        let encrypted = encrypt(domain, &NoteWithSeed { note: new, rseed }, [0; crate::note_encryption::FREE_MEMO_SIZE],
+            None, cv, &mut rng);
+        actions.push(Action { cv_net: cv.to_affine(), nullifier: nf, rk, cm: new.commitment(), encrypted });
+        alphas.push(alpha);
+        rcvs.push(rcv);
+    }
+    let s = setup();
+    // proves for the given public inputs and says whether the proof holds for them
+    let prove = |instances: &[Vec<Base>]| {
+        let columns: Vec<[&[Base]; 1]> = instances.iter().map(|i| [i.as_slice()]).collect();
+        let columns: Vec<&[&[Base]]> = columns.iter().map(|c| c.as_slice()).collect();
+        let mut transcript = Blake2bWrite::<_, vesta::Affine, Challenge255<_>>::init(vec![]);
+        create_proof(&s.params, &s.pk, &circuits, &columns, StdRng::seed_from_u64(114), &mut transcript).unwrap();
+        let proof = transcript.finalize();
+        let mut transcript = Blake2bRead::<_, vesta::Affine, Challenge255<_>>::init(&proof[..]);
+        let valid =
+            verify_proof(&s.params, &s.vk, SingleVerifier::new(&s.params), &columns, &mut transcript).is_ok();
+        (proof, valid)
+    };
+
+    // the control: with an origin per action the proof is valid
+    assert!(prove(&instances).1);
+
+    for coin_community in [community, foreign] {
+        // the attacker proves for the one origin the bundle will name; the proof depends on its
+        // public inputs, so one made for other inputs would fail for that reason alone
+        for instance in &mut instances {
+            instance[INSTANCE_COIN_COMMUNITY] = coin_community.to_base();
+        }
+        let (proof, _) = prove(&instances);
+        let mut bundle = Bundle {
+            anchor,
+            now: NOW,
+            community,
+            coin_community,
+            actions: actions.clone(),
+            proof,
+            spend_auth_sigs: vec![],
+            binding_sig: [0u8; 64].into(),
+        };
+        let sighash = bundle.sighash();
+        bundle.spend_auth_sigs =
+            alphas.iter().map(|a| sign_spend(&alice.sk.spend_authorizing_key(), *a, &sighash, &mut rng)).collect();
+        bundle.binding_sig = signature::sign_binding(&rcvs, &sighash, &mut rng);
+        // signatures and balance hold, the proof does not
+        assert_eq!(ledger.verify(&bundle, &sighash), Err(VerifyError::Proof));
     }
 }
 
@@ -628,6 +807,20 @@ fn the_wire_decoder_is_strict() {
     let mut one_action = shielded.clone();
     one_action.actions.pop();
     assert_eq!(from_wire(&one_action, &auth, community, now).unwrap_err(), WireError::WrongActionCount(1));
+
+    // the origin is always written out, so there is one encoding for the community's own coins
+    let mut no_origin = shielded.clone();
+    no_origin.coin_community.clear();
+    assert_eq!(
+        from_wire(&no_origin, &auth, community, now).unwrap_err(),
+        WireError::WrongLength("coin_community")
+    );
+    // wider than 128 bits it would spill into the fields it is packed with in the commitment
+    no_origin.coin_community = [shielded.coin_community.as_slice(), &[1]].concat();
+    assert_eq!(
+        from_wire(&no_origin, &auth, community, now).unwrap_err(),
+        WireError::WrongLength("coin_community")
+    );
 
     let mut other_version = shielded.clone();
     other_version.circuit_version = 99;
@@ -716,7 +909,7 @@ fn a_bundle_decoded_with_another_time_is_rejected() {
 fn a_creation_can_be_spent() {
     use ff::PrimeField;
     let mut rng = StdRng::seed_from_u64(93);
-    let community = Base::from(COMMUNITY);
+    let community = community_id(COMMUNITY);
     let member = Wallet::new(4);
     let shop = Wallet::new(5);
 
@@ -732,7 +925,7 @@ fn a_creation_can_be_spent() {
     let mut cm_bytes = [0u8; 32];
     let rc = unsafe {
         crate::ffi::grdzk_creation_commitment(
-            community.to_repr().as_ptr(),
+            community.0.as_ptr(),
             1_000_0000,
             created_at,
             0,
@@ -757,7 +950,7 @@ fn a_creation_can_be_spent() {
     let position = member_tree.follow(&[cm], &[0])[0];
 
     // 20 days later the member pays everything to a shop
-    let worth = decay::decay_windowed(1_000_0000, 20 * DAY);
+    let worth = decay::decay(1_000_0000, 20 * DAY);
     let spend = SpendInfo {
         fvk: member.fvk,
         note: NoteWithSeed { note, rseed },
@@ -765,6 +958,7 @@ fn a_creation_can_be_spent() {
         path: member_tree.tree.witness((position as u64).into()).unwrap(),
     };
     let unauthorized = build(
+        community,
         community,
         ledger.tree.root(),
         NOW,
@@ -783,8 +977,7 @@ fn a_creation_can_be_spent() {
 /// repeated migration) still get different commitments, because rho comes from the position.
 #[test]
 fn identical_creations_stay_distinct() {
-    use ff::PrimeField;
-    let community = Base::from(COMMUNITY);
+    let community = community_id(COMMUNITY);
     let member = Wallet::new(6);
     let address = member.fvk.creation_address(2026, 4).unwrap().to_raw();
     let zero = [0u8; 32];
@@ -792,7 +985,7 @@ fn identical_creations_stay_distinct() {
         let mut cm = [0u8; 32];
         let rc = unsafe {
             crate::ffi::grdzk_creation_commitment(
-                community.to_repr().as_ptr(),
+                community.0.as_ptr(),
                 value,
                 created_at,
                 0,
