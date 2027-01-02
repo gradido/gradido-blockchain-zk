@@ -11,7 +11,8 @@
 //!
 //! const review = reviewSigningRequest(sk, communityId, requestBytes);
 //! // show review.payments and review.change, and review.coinCommunity whenever its bytes differ
-//! // from communityId (the coins come from another community), then ask the owner
+//! // from communityId (the coins come from another community), the same for the communityId of
+//! // each payment (it goes to another community), then ask the owner
 //! const { signatures } = signSigningRequest(sk, communityId, requestBytes);
 //! ```
 //!
@@ -34,7 +35,9 @@ use crate::signer::{self, Review, SigningRequest};
 const TYPES: &str = r#"
 /** A payment to someone else, as the device shows it. */
 export interface Payment {
-  /** "gdd1..." */
+  /** 16 bytes: where the recipient gets it; show it when it differs from your communityId */
+  communityId: Uint8Array;
+  /** "gdd1...", names the same community */
   address: string;
   /** GradidoUnit (GDD * 10^4) at createdAt */
   value: bigint;
@@ -96,11 +99,12 @@ fn unpadded(data: &[u8]) -> Uint8Array {
     bytes(&data[..end])
 }
 
-fn review_object(review: &Review, community: CommunityId) -> Object {
+fn review_object(review: &Review) -> Object {
     let payments = Array::new();
     for p in &review.payments {
         let payment = Object::new();
-        set(&payment, "address", address::encode(&p.address, &community.0));
+        set(&payment, "communityId", bytes(&p.community.0));
+        set(&payment, "address", address::encode(&p.address, &p.community.0));
         set(&payment, "value", BigInt::from(p.value));
         set(&payment, "kind", match p.kind {
             NoteKind::Normal => "normal",
@@ -168,7 +172,7 @@ pub fn decode_address(text: &str) -> Result<Object, JsError> {
 }
 
 /// Checks a signing request against the key without signing:
-/// `{ createdAt, coinCommunity, payments: [{ address, value, kind, memo, freeMemo }], change, spends, sighash }`.
+/// `{ createdAt, coinCommunity, payments: [{ communityId, address, value, kind, memo, freeMemo }], change, spends, sighash }`.
 /// `communityId` is the 16-byte id (UUID) of the community.
 #[wasm_bindgen(js_name = reviewSigningRequest, unchecked_return_type = "Review")]
 pub fn review_signing_request(
@@ -180,7 +184,7 @@ pub fn review_signing_request(
     let community = CommunityId(array(community_id, "community id")?);
     let review = signer::review(&request, &spending_key(spending_key_bytes)?, community)
         .map_err(|e| JsError::new(&format!("{e:?}")))?;
-    Ok(review_object(&review, community))
+    Ok(review_object(&review))
 }
 
 /// Checks the request and signs it: `{ review, signatures: [Uint8Array(64), ...] }`. The
@@ -201,7 +205,7 @@ pub fn sign_signing_request(
         list.push(&bytes(&signer::signature_bytes(signature)));
     }
     let object = Object::new();
-    set(&object, "review", review_object(&review, community));
+    set(&object, "review", review_object(&review));
     set(&object, "signatures", list);
     Ok(object)
 }

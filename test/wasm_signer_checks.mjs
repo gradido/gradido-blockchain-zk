@@ -54,6 +54,7 @@ export async function runChecks(zk, io) {
     assert(review.payments.length === 1, "one payment");
     const payment = review.payments[0];
     assert(payment.address === (await io.text("bob_address.txt")), "recipient");
+    assert(equalBytes(payment.communityId, communityId), "community of the recipient");
     assert(payment.value === 3000000n, "amount");
     assert(payment.kind === "normal", "kind");
     assert(new TextDecoder().decode(payment.memo) === "Danke fuer die Gartenarbeit", "memo");

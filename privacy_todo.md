@@ -599,7 +599,8 @@ Schöpfungs-Notes werden hier ganz normal als Inputs ausgegeben.
 
 **Stand `gradido-blockchain-zk` (Circuit-Version 3), noch nicht umgesetzt:** Zeitschloss für
 Deferred/Redeem (E8) und `expiry_epoch`-Check (E10) — `note_kind` und `expiry_epoch` werden nur
-committet und bereichsgeprüft; Transfers zwischen Communities (`cross_community_cv`).
+committet und bereichsgeprüft. Transfers zwischen Communities sind umgesetzt (`src/cross.rs`), der Circuit blieb
+dafür unverändert.
 
 ### Circuit B — Creation: **entfällt**
 Die Schöpfung ist öffentlich, der Node rechnet `cm` selbst (E7), und der Signierer ist ein
@@ -636,9 +637,10 @@ Keine Rückwärtskompatibilität nötig — es gibt keine alte Chain.
   Typen würden verraten, dass ein Transaktionslink erstellt oder eingelöst wurde. Die Art der
   Note und das Zeitschloss stecken in der Note und werden vom Proof erzwungen (E8).
 - **Aufteilung nach Sighash:** `ShieldedBundle` (Anchor, Actions, `cross_community_cv`,
-  `circuit_version`, `coin_community`) liegt im `TransactionBody` und ist damit über
-  `body_bytes` signiert. `coin_community = 5` (16 Byte UUID, immer gesetzt) fehlt noch in
-  `shielded.proto`.
+  `circuit_version`, `coin_community`, `inbound_hash`) liegt im `TransactionBody` und ist damit über
+  `body_bytes` signiert. In `shielded.proto` fehlen noch `coin_community = 5`
+  (16 Byte UUID, immer gesetzt) und `inbound_hash = 6` (32 Byte, nur beim OUTBOUND), in
+  `gradido_transaction.proto` das beigelegte INBOUND.
   `ShieldedAuthorization` (Proof, `spend_auth_sigs`, `binding_sig`) liegt in
   `GradidoTransaction` außerhalb der Signatur — wie bei Orchard, wo Proof und Signaturen nicht
   Teil des Sighash sind.
@@ -651,8 +653,12 @@ Keine Rückwärtskompatibilität nötig — es gibt keine alte Chain.
   nur noch, dass die ankernormierten Werte (E2) exakt dasselbe ergeben wie `unit.c`.
 
 **Cross-Community:** `pairing_ledger_anchor` bleibt öffentlich. OUTBOUND auf A und INBOUND
-auf B tragen dasselbe `cross_community_cv`; der Node vergleicht nur Bytes — Betrag bleibt
-verborgen.
+auf B tragen dasselbe `cross_community_cv`; der Betrag bleibt verborgen. Der Bytevergleich allein
+wäre **unsicher**: Mit einem negativen Betrag ließe sich auf A Geld erzeugen. Deshalb gilt ein
+OUTBOUND nur zusammen mit seinem gültigen INBOUND. Dessen Anker ist fest die Wurzel des leeren
+Baums, es kann also nur Dummys ausgeben, und der Betrag ist die Summe seiner neuen Notes, also
+nie negativ. Das OUTBOUND enthält den Hash des INBOUND-Bodys (`inbound_hash`), damit niemand den
+Empfänger austauschen kann. Geprüft wird beides mit `grdzk_cross_verify`.
 
 ---
 
@@ -662,6 +668,10 @@ verborgen.
   `validate::Type::SINGLE`
 - Neu: Nullifier-Set (LMDB, `src/model/files/LMDBWrapper`), Note-Commitment-Tree +
   Anchor-Root-Historie, beides pro Community
+- Cross-Community: Node A bestätigt ein OUTBOUND nur mit beiliegendem, gültigem INBOUND und
+  speichert beide. Node B nimmt das INBOUND erst, wenn das OUTBOUND auf A bestätigt ist, ohne
+  120-s-Frist und ohne seinen Anker nachzuschlagen. Doppeltes Einlösen scheitert an den
+  Nullifiern. Solange INBOUNDs offen sein können, muss B deren Circuit-Version annehmen.
 - Neu: Schöpfungsindex pro Community — Summe pro (Monatsadresse, Zielmonat) und
   Adresse → Zielmonat (E7). Auswertungen pro Kategorie und Projektbezug für die
   Plausibilitätsprüfung können auch außerhalb des Nodes laufen.
@@ -688,7 +698,8 @@ verborgen.
 ## 7. Was öffentlich bleibt
 
 Transaktionstyp, Zeitstempel, Community-ID, Cross-Group-Richtung, Anzahl Actions (nur 2 oder 8,
-mit Dummys aufgefüllt), Herkunft der Coins (`coin_community`).
+mit Dummys aufgefüllt), Herkunft der Coins (`coin_community`); bei Cross-Community beide Communities
+und dass OUTBOUND und INBOUND zusammengehören.
 
 Schöpfungen bleiben bewusst öffentlich (E7): Betrag, Zieldatum, Kategorie, Projektbezug,
 Monatsadresse, Signierer, `memo_cm`. Daraus ablesbar — und gewollt für die

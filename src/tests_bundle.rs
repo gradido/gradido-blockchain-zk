@@ -753,6 +753,7 @@ fn actions_of_different_origin_do_not_make_a_bundle() {
         }
         let (proof, _) = prove(&instances);
         let mut bundle = Bundle {
+            cross: crate::bundle::Cross::Local,
             anchor,
             now: NOW,
             community,

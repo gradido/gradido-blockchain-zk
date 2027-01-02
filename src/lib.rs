@@ -8,6 +8,7 @@
 pub mod address;
 pub mod bundle;
 pub mod circuit;
+pub mod cross;
 pub mod decay;
 pub mod keys;
 pub mod memo;
@@ -28,6 +29,8 @@ pub mod wire;
 mod tests;
 #[cfg(test)]
 mod tests_bundle;
+#[cfg(test)]
+mod tests_cross;
 #[cfg(test)]
 mod tests_decay;
 #[cfg(test)]

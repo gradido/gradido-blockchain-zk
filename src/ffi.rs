@@ -174,10 +174,11 @@ pub unsafe extern "C" fn grdzk_buffer_free(buf: *mut GrdzkBuffer) {
 // what the node checks and appends is exactly what the proof covered.
 
 use crate::bundle;
+use crate::cross::{self, CrossError};
 use crate::keys::Address;
 use crate::note::{creation_rho, from_parts, CommunityId, NoteKind, RandomSeed};
 use crate::tree::CommitmentTree;
-use crate::wire;
+use crate::wire::{self, WireError};
 
 pub const GRDZK_ERR_WIRE: i32 = -10;
 pub const GRDZK_ERR_PROOF: i32 = -11;
@@ -187,6 +188,7 @@ pub const GRDZK_ERR_BAD_ADDRESS: i32 = -14;
 pub const GRDZK_ERR_TREE_FULL: i32 = -15;
 pub const GRDZK_ERR_BUFFER_TOO_SMALL: i32 = -16;
 pub const GRDZK_ERR_DOUBLE_SPEND: i32 = -17;
+pub const GRDZK_ERR_CROSS_COMMUNITY: i32 = -18;
 
 unsafe fn slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if ptr.is_null() || len > isize::MAX as usize {
@@ -276,22 +278,99 @@ pub unsafe extern "C" fn grdzk_bundle_verify(
         }
         match bundle::verify_bundle_crypto(&bundle, &sighash) {
             Ok(()) => {
-                let mut effects = Vec::with_capacity(effects_size(actions));
-                effects.extend_from_slice(&bundle.anchor.to_repr());
-                effects.extend_from_slice(&bundle.coin_community.0);
-                for action in &bundle.actions {
-                    effects.extend_from_slice(&action.nullifier.to_repr());
-                    effects.extend_from_slice(&action.cm.to_repr());
-                }
-                std::ptr::copy_nonoverlapping(effects.as_ptr(), out_effects, effects.len());
-                *out_actions = actions;
+                write_effects(&bundle, out_effects, out_actions);
                 GRDZK_OK
             }
-            Err(bundle::VerifyError::Proof) => GRDZK_ERR_PROOF,
-            Err(bundle::VerifyError::SpendAuth(_)) => GRDZK_ERR_SPEND_AUTH,
-            Err(bundle::VerifyError::Binding) => GRDZK_ERR_BINDING,
-            Err(bundle::VerifyError::DoubleSpend(_)) => GRDZK_ERR_DOUBLE_SPEND,
-            Err(_) => GRDZK_ERR_VERIFY_FAILED,
+            Err(e) => verify_error(e),
+        }
+    }));
+    result.unwrap_or(GRDZK_ERR_PANIC)
+}
+
+/// The caller has checked that `out_effects` holds `effects_size` of the bundle.
+unsafe fn write_effects(bundle: &bundle::Bundle, out_effects: *mut u8, out_actions: *mut usize) {
+    let actions = bundle.actions.len();
+    let mut effects = Vec::with_capacity(effects_size(actions));
+    effects.extend_from_slice(&bundle.anchor.to_repr());
+    effects.extend_from_slice(&bundle.coin_community.0);
+    for action in &bundle.actions {
+        effects.extend_from_slice(&action.nullifier.to_repr());
+        effects.extend_from_slice(&action.cm.to_repr());
+    }
+    std::ptr::copy_nonoverlapping(effects.as_ptr(), out_effects, effects.len());
+    *out_actions = actions;
+}
+
+fn verify_error(e: bundle::VerifyError) -> i32 {
+    match e {
+        bundle::VerifyError::Proof => GRDZK_ERR_PROOF,
+        bundle::VerifyError::SpendAuth(_) => GRDZK_ERR_SPEND_AUTH,
+        bundle::VerifyError::Binding => GRDZK_ERR_BINDING,
+        bundle::VerifyError::DoubleSpend(_) => GRDZK_ERR_DOUBLE_SPEND,
+        bundle::VerifyError::CrossCommunity => GRDZK_ERR_CROSS_COMMUNITY,
+        _ => GRDZK_ERR_VERIFY_FAILED,
+    }
+}
+
+/// Which half `grdzk_cross_verify` returns the effects of; the values of `CrossGroupType`.
+pub const GRDZK_INBOUND: i32 = 1;
+pub const GRDZK_OUTBOUND: i32 = 2;
+
+/// Verify both halves of a cross community transfer (`cross::verify_cross`).
+///
+/// Each half is its `body_bytes` and its serialised `ShieldedAuthorization`, exactly as in the
+/// transaction. `from` and `to` are the 16-byte UUIDs of the communities on whose chains the
+/// OUTBOUND and the INBOUND are. `half` says whose effects to return, in the layout of
+/// `grdzk_bundle_verify`; `out_effects` must hold `GRDZK_BUNDLE_MAX_EFFECTS_SIZE` bytes. On any
+/// error `out_actions` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn grdzk_cross_verify(
+    outbound_body: *const u8,
+    outbound_body_len: usize,
+    outbound_authorization: *const u8,
+    outbound_authorization_len: usize,
+    inbound_body: *const u8,
+    inbound_body_len: usize,
+    inbound_authorization: *const u8,
+    inbound_authorization_len: usize,
+    from: *const u8,
+    to: *const u8,
+    half: i32,
+    out_effects: *mut u8,
+    out_effects_size: usize,
+    out_actions: *mut usize,
+) -> i32 {
+    if out_actions.is_null() {
+        return GRDZK_ERR_NULL_POINTER;
+    }
+    *out_actions = 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (Some(out_body), Some(out_auth), Some(in_body), Some(in_auth), Some(from), Some(to), false) = (
+            slice(outbound_body, outbound_body_len),
+            slice(outbound_authorization, outbound_authorization_len),
+            slice(inbound_body, inbound_body_len),
+            slice(inbound_authorization, inbound_authorization_len),
+            community_id(from),
+            community_id(to),
+            out_effects.is_null(),
+        ) else {
+            return GRDZK_ERR_NULL_POINTER;
+        };
+        if half != GRDZK_INBOUND && half != GRDZK_OUTBOUND {
+            return GRDZK_ERR_BAD_VALUE;
+        }
+        if out_effects_size < GRDZK_BUNDLE_MAX_EFFECTS_SIZE {
+            return GRDZK_ERR_BUFFER_TOO_SMALL;
+        }
+        match cross::verify_cross((out_body, out_auth), (in_body, in_auth), from, to) {
+            Ok(transfer) => {
+                let bundle = if half == GRDZK_OUTBOUND { transfer.outbound() } else { transfer.inbound() };
+                write_effects(bundle, out_effects, out_actions);
+                GRDZK_OK
+            }
+            Err(CrossError::Wire(WireError::PairMismatch(_) | WireError::WrongDirection)) => GRDZK_ERR_CROSS_COMMUNITY,
+            Err(CrossError::Wire(_)) => GRDZK_ERR_WIRE,
+            Err(CrossError::Outbound(e) | CrossError::Inbound(e)) => verify_error(e),
         }
     }));
     result.unwrap_or(GRDZK_ERR_PANIC)

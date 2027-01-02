@@ -77,6 +77,7 @@ void grdzk_buffer_free(grdzk_buffer* buf);
  *
  * What a node needs:
  *   grdzk_bundle_verify        proof and signatures of a shielded transfer
+ *   grdzk_cross_verify         the same for a transfer between two communities
  *   grdzk_tree_*               note commitment tree; its roots are the valid anchors
  *   grdzk_creation_commitment  note commitment of a public creation (E7)
  *
@@ -96,6 +97,8 @@ void grdzk_buffer_free(grdzk_buffer* buf);
 #define GRDZK_ERR_TREE_FULL     -15
 #define GRDZK_ERR_BUFFER_TOO_SMALL -16 /*!< out_effects_size too small for this bundle */
 #define GRDZK_ERR_DOUBLE_SPEND  -17  /*!< the bundle spends the same note twice */
+#define GRDZK_ERR_CROSS_COMMUNITY -18 /*!< OUTBOUND and INBOUND do not belong together, or one of them
+                                          was given to grdzk_bundle_verify */
 
 /*! A bundle has 2 or 8 actions. A buffer of GRDZK_BUNDLE_MAX_EFFECTS_SIZE holds the effects of
  *  either. */
@@ -105,7 +108,7 @@ void grdzk_buffer_free(grdzk_buffer* buf);
 /*! Build the keys of the shielded transfer circuit up front (about a second). */
 int32_t grdzk_bundle_init(void);
 
-/*! Verify proof and signatures of a shielded transfer. Thread-safe.
+/*! Verify proof and signatures of a shielded transfer inside one community. Thread-safe.
  *
  *  The encodings must be canonical (as the Rust encoder writes them); pass the bytes exactly as
  *  they appear in the transaction, do not re-encode them.
@@ -134,6 +137,56 @@ int32_t grdzk_bundle_verify(
     const uint8_t* community,
     uint64_t       now,
     const uint8_t* sighash,
+    uint8_t*       out_effects,
+    size_t         out_effects_size,
+    size_t*        out_actions
+);
+
+/* values of TransactionBody.CrossGroupType */
+#define GRDZK_INBOUND   1
+#define GRDZK_OUTBOUND  2
+
+/*! Verify a transfer from community `from` to community `to`, both halves at once. Thread-safe.
+ *
+ *  The value leaves `from` with the OUTBOUND and arrives in `to` with the INBOUND. Proof that the
+ *  hidden amount is not negative is the INBOUND itself, so an OUTBOUND is never valid alone:
+ *
+ *  - Nodes of `from` confirm an OUTBOUND only if its INBOUND came with it and this check passes,
+ *    and keep the INBOUND with it. Then, as for every transfer: anchor known, nullifiers fresh,
+ *    append the commitments (effects of GRDZK_OUTBOUND).
+ *  - Nodes of `to` confirm an INBOUND only once its OUTBOUND is **confirmed on the chain of
+ *    `from`** (the same body bytes) and this check passes. That can be days later: there is no
+ *    time window against created_at. Do **not** look up its anchor, it is always the root of the
+ *    empty tree, which is checked here. The nullifiers have to be fresh as always (effects of
+ *    GRDZK_INBOUND); that also stops a second INBOUND for the same OUTBOUND.
+ *
+ *  Checked here: proofs and signatures of both halves, balance including the amount in transit,
+ *  that the OUTBOUND names the hash of exactly this INBOUND body, and that amount commitment,
+ *  created_at, origin of the coins and both communities agree.
+ *
+ *  \param outbound_body           body_bytes of the OUTBOUND transaction, not re-encoded
+ *  \param outbound_authorization  its serialised ShieldedAuthorization
+ *  \param inbound_body            body_bytes of the INBOUND transaction, not re-encoded
+ *  \param inbound_authorization   its serialised ShieldedAuthorization
+ *  \param from, to                16-byte UUIDs of the communities whose chains the OUTBOUND and the
+ *                                 INBOUND are on
+ *  \param half                    GRDZK_OUTBOUND or GRDZK_INBOUND: whose effects to return
+ *  \param out_effects             written on success, same layout as grdzk_bundle_verify
+ *  \param out_effects_size        at least GRDZK_BUNDLE_MAX_EFFECTS_SIZE
+ *  \param out_actions             number of actions on success, otherwise 0
+ *  \return GRDZK_OK, GRDZK_ERR_CROSS_COMMUNITY or a code of grdzk_bundle_verify */
+int32_t grdzk_cross_verify(
+    const uint8_t* outbound_body,
+    size_t         outbound_body_len,
+    const uint8_t* outbound_authorization,
+    size_t         outbound_authorization_len,
+    const uint8_t* inbound_body,
+    size_t         inbound_body_len,
+    const uint8_t* inbound_authorization,
+    size_t         inbound_authorization_len,
+    const uint8_t* from,
+    const uint8_t* to,
+    int32_t        half,
     uint8_t*       out_effects,
     size_t         out_effects_size,
     size_t*        out_actions
