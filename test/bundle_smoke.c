@@ -42,6 +42,7 @@ int main(int argc, char **argv) {
     const uint64_t now = 1800000000ULL;
     uint8_t effects[48 + 64 * 2]; /* exactly what a bundle with 2 actions needs */
     size_t actions = 99;
+    const uint8_t zero_id[16] = {0};
 
     expect("bundle init", grdzk_bundle_init(), GRDZK_OK);
     memset(effects, 0, sizeof effects);
@@ -106,6 +107,38 @@ int main(int argc, char **argv) {
            GRDZK_ERR_WIRE);
     expect("null pointer", grdzk_bundle_verify(NULL, 0, auth, auth_len, community, now, sighash, effects, sizeof effects, &actions),
            GRDZK_ERR_NULL_POINTER);
+
+    /* a transfer to another community: both halves are verified together */
+    size_t ob_len, oa_len, ib_len, ia_len, to_len;
+    uint8_t *ob = slurp(dir, "outbound_body.bin", &ob_len);
+    uint8_t *oa = slurp(dir, "outbound_authorization.bin", &oa_len);
+    uint8_t *ib = slurp(dir, "inbound_body.bin", &ib_len);
+    uint8_t *ia = slurp(dir, "inbound_authorization.bin", &ia_len);
+    uint8_t *to = slurp(dir, "other_community.bin", &to_len);
+    uint8_t out_effects[GRDZK_BUNDLE_MAX_EFFECTS_SIZE], in_effects[GRDZK_BUNDLE_MAX_EFFECTS_SIZE];
+    expect("outbound half", grdzk_cross_verify(ob, ob_len, oa, oa_len, ib, ib_len, ia, ia_len, community, to,
+           GRDZK_OUTBOUND, out_effects, sizeof out_effects, &actions), GRDZK_OK);
+    expect("2 actions", (int32_t)actions, 2);
+    expect("inbound half", grdzk_cross_verify(ob, ob_len, oa, oa_len, ib, ib_len, ia, ia_len, community, to,
+           GRDZK_INBOUND, in_effects, sizeof in_effects, &actions), GRDZK_OK);
+    expect("the coins keep their origin", memcmp(in_effects + 32, community, 16), 0);
+    GrdzkTree *empty = grdzk_tree_new();
+    uint8_t inbound_anchor[32];
+    grdzk_tree_root(empty, inbound_anchor);
+    grdzk_tree_free(empty);
+    expect("the inbound anchor is the empty tree", memcmp(in_effects, inbound_anchor, 32), 0);
+    expect("the halves have different effects", memcmp(out_effects, in_effects, 32) != 0, 1);
+    expect("halves swapped", grdzk_cross_verify(ib, ib_len, ia, ia_len, ob, ob_len, oa, oa_len, community, to,
+           GRDZK_OUTBOUND, out_effects, sizeof out_effects, &actions), GRDZK_ERR_CROSS_COMMUNITY);
+    expect("no actions reported on failure", (int32_t)actions, 0);
+    expect("another target community", grdzk_cross_verify(ob, ob_len, oa, oa_len, ib, ib_len, ia, ia_len, community, zero_id,
+           GRDZK_OUTBOUND, out_effects, sizeof out_effects, &actions), GRDZK_ERR_CROSS_COMMUNITY);
+    expect("unknown half", grdzk_cross_verify(ob, ob_len, oa, oa_len, ib, ib_len, ia, ia_len, community, to,
+           0, out_effects, sizeof out_effects, &actions), GRDZK_ERR_BAD_VALUE);
+    expect("small buffer", grdzk_cross_verify(ob, ob_len, oa, oa_len, ib, ib_len, ia, ia_len, community, to,
+           GRDZK_OUTBOUND, out_effects, 176, &actions), GRDZK_ERR_BUFFER_TOO_SMALL);
+    expect("outbound without inbound", grdzk_cross_verify(ob, ob_len, oa, oa_len, NULL, 0, NULL, 0, community, to,
+           GRDZK_OUTBOUND, out_effects, sizeof out_effects, &actions), GRDZK_ERR_NULL_POINTER);
 
     /* the sighash of a body is stable and depends on every byte */
     uint8_t h1[32], h2[32], body_copy[4] = {1, 2, 3, 4};

@@ -29,6 +29,7 @@ use reddsa::{
 };
 
 use crate::circuit::action_slice::{ActionSliceCircuit, K, MERKLE_DEPTH};
+use crate::cross::VerifiedCross;
 use crate::decay;
 use crate::keys::{Address, FullViewingKey, SpendAuthorizingKey, SpendingKey};
 use crate::note::{from_parts, CommunityId, NoteError, NoteKind, RandomSeed};
@@ -139,15 +140,28 @@ pub struct UnauthorizedBundle {
     pub community: CommunityId,
     /// home community of the coins moved; all notes of the bundle carry it, dummies included
     pub coin_community: CommunityId,
+    pub cross: Cross,
     pub actions: Vec<Action>,
     pub proof: Vec<u8>,
     /// rerandomisers; the device needs the one of its spend to sign
     pub alphas: Vec<pallas::Scalar>,
-    rcvs: Vec<pallas::Scalar>,
+    /// their sum is the key of the binding signature
+    pub(crate) rcvs: Vec<pallas::Scalar>,
     /// for dummy spends the builder holds the key and signs itself
     dummy_asks: Vec<Option<SpendAuthorizingKey>>,
     /// openings of the created notes, for the signing device
-    outputs: Vec<OutputOpening>,
+    pub(crate) outputs: Vec<OutputOpening>,
+}
+
+/// Whether value crosses the community boundary, and how (`crate::cross`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cross {
+    /// everything stays in the community
+    Local,
+    /// the value in `cv` leaves; `inbound_hash` is the sighash of the one body it may arrive with
+    Outbound { cv: pallas::Affine, inbound_hash: [u8; 32] },
+    /// the value in `cv` arrives
+    Inbound { cv: pallas::Affine },
 }
 
 /// A complete shielded transfer (proto `ShieldedBundle` + `ShieldedAuthorization`).
@@ -158,6 +172,7 @@ pub struct Bundle {
     pub community: CommunityId,
     /// home community of the coins moved; all notes of the bundle carry it, dummies included
     pub coin_community: CommunityId,
+    pub cross: Cross,
     pub actions: Vec<Action>,
     pub proof: Vec<u8>,
     pub spend_auth_sigs: Vec<Signature<SpendAuth>>,
@@ -177,6 +192,8 @@ pub enum BuildError {
     WrongCommunity,
     /// the spent note is a coin of another origin than the transfer; one transfer per origin
     WrongCoinCommunity,
+    /// a cross community transfer needs two communities
+    SameCommunity,
     /// the output cannot be written as a note (value, time or expiry out of range)
     InvalidNote(NoteError),
     /// the memo opening of an output does not give its `memo_cm`
@@ -202,6 +219,8 @@ pub enum VerifyError {
     Proof,
     SpendAuth(usize),
     Binding,
+    /// one half of a cross community transfer, which is only valid together with the other
+    CrossCommunity,
 }
 
 /// What a spend is worth at `now`.
@@ -276,6 +295,27 @@ pub fn build(
     ovk: Option<[u8; 32]>,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<UnauthorizedBundle, BuildError> {
+    build_part(Part { community, coin_community, anchor, now, spends, outputs }, 0, ovk, rng)
+}
+
+/// What happens in one community.
+pub(crate) struct Part {
+    pub community: CommunityId,
+    pub coin_community: CommunityId,
+    pub anchor: Base,
+    pub now: u64,
+    pub spends: Vec<SpendInfo>,
+    pub outputs: Vec<OutputInfo>,
+}
+
+/// `build` for a part whose spends are worth `excess` more than its outputs.
+pub(crate) fn build_part(
+    part: Part,
+    excess: i128,
+    ovk: Option<[u8; 32]>,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<UnauthorizedBundle, BuildError> {
+    let Part { community, coin_community, anchor, now, spends, outputs } = part;
     if spends.len() > MAX_ACTIONS {
         return Err(BuildError::TooManySpends);
     }
@@ -309,7 +349,7 @@ pub fn build(
             return Err(BuildError::MemoMismatch);
         }
     }
-    if spent != created {
+    if i128::from(spent) - i128::from(created) != excess {
         return Err(BuildError::Unbalanced { spent, created });
     }
 
@@ -403,6 +443,7 @@ pub fn build(
         now,
         community,
         coin_community,
+        cross: Cross::Local,
         actions,
         proof: transcript.finalize(),
         alphas,
@@ -442,7 +483,7 @@ pub fn body_sighash(body_bytes: &[u8]) -> [u8; 32] {
 }
 
 /// A canonical hash over the effecting data of a bundle: anchor, time, community, origin of the
-/// coins and actions.
+/// coins, what crosses the community boundary and actions.
 /// Proof and signatures are not covered, as in Orchard — the proof only attests to public inputs
 /// that are covered. In a transaction the sighash is the hash of `body_bytes` instead; this is
 /// the standalone equivalent.
@@ -451,6 +492,7 @@ pub fn sighash(
     now: u64,
     community: CommunityId,
     coin_community: CommunityId,
+    cross: &Cross,
     actions: &[Action],
 ) -> [u8; 32] {
     let mut state = blake2b_simd::Params::new()
@@ -462,6 +504,11 @@ pub fn sighash(
     state.update(&community.0);
     state.update(&coin_community.0);
     state.update(&CIRCUIT_VERSION.to_le_bytes());
+    match cross {
+        Cross::Local => state.update(&[0]),
+        Cross::Inbound { cv } => state.update(&[1]).update(&cv.to_bytes()),
+        Cross::Outbound { cv, inbound_hash } => state.update(&[2]).update(&cv.to_bytes()).update(inbound_hash),
+    };
     for a in actions {
         state.update(&a.cv_net.to_bytes());
         state.update(&a.nullifier.to_repr());
@@ -478,12 +525,12 @@ pub fn sighash(
 
 impl UnauthorizedBundle {
     pub fn sighash(&self) -> [u8; 32] {
-        sighash(self.anchor, self.now, self.community, self.coin_community, &self.actions)
+        sighash(self.anchor, self.now, self.community, self.coin_community, &self.cross, &self.actions)
     }
 
     /// The serialised `ShieldedBundle` for the transaction body.
     pub fn shielded_bytes(&self) -> Vec<u8> {
-        crate::wire::encode_shielded(self.anchor, self.coin_community, &self.actions)
+        crate::wire::encode_shielded(self.anchor, self.coin_community, &self.cross, &self.actions)
     }
 
     /// What the signing device needs (`crate::signer`): the body the bundle was put into, the
@@ -496,6 +543,7 @@ impl UnauthorizedBundle {
             alphas: (0..self.actions.len())
                 .map(|i| self.dummy_asks[i].is_none().then_some(self.alphas[i]))
                 .collect(),
+            inbound: None,
         }
     }
 
@@ -540,6 +588,7 @@ impl UnauthorizedBundle {
             now: self.now,
             community: self.community,
             coin_community: self.coin_community,
+            cross: self.cross,
             actions: self.actions,
             proof: self.proof,
             spend_auth_sigs,
@@ -603,10 +652,17 @@ impl Ledger {
     /// Checks a bundle against the current state without changing it. `sighash` is what the
     /// signatures cover: `Bundle::sighash()` standalone, the hash of `body_bytes` in a transaction.
     pub fn verify(&self, bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), VerifyError> {
+        self.check_state(bundle)?;
+        verify_bundle_crypto(bundle, sighash)
+    }
+
+    /// Room in the tree, anchor known, nullifiers fresh.
+    fn check_state(&self, bundle: &Bundle) -> Result<(), VerifyError> {
         if !self.tree.has_room_for(bundle.actions.len()) {
             return Err(VerifyError::TreeFull);
         }
-        if !self.anchors.0.contains(&bundle.anchor) {
+        // an INBOUND has the root of the empty tree instead (`wire::decode_pair`), so it never expires
+        if !matches!(bundle.cross, Cross::Inbound { .. }) && !self.anchors.0.contains(&bundle.anchor) {
             return Err(VerifyError::UnknownAnchor);
         }
         for nf in &bundle.nullifiers() {
@@ -614,13 +670,31 @@ impl Ledger {
                 return Err(VerifyError::DoubleSpend(DoubleSpend(nf.to_repr())));
             }
         }
-        verify_bundle_crypto(bundle, sighash)
+        Ok(())
     }
 
     /// Verifies and, if valid, applies the bundle: nullifiers spent, new notes in the tree.
     /// Every check runs in `verify`, so nothing below can fail halfway.
     pub fn apply(&mut self, bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), VerifyError> {
         self.verify(bundle, sighash)?;
+        self.append(bundle)
+    }
+
+    /// Applies the OUTBOUND to the ledger of the community the value leaves.
+    pub fn apply_outbound(&mut self, transfer: &VerifiedCross) -> Result<(), VerifyError> {
+        self.check_state(transfer.outbound())?;
+        self.append(transfer.outbound())
+    }
+
+    /// Applies the INBOUND to the ledger of the community the value arrives in. Only the caller
+    /// can know, and has to check, that the OUTBOUND is confirmed in the other community. A
+    /// second INBOUND for it fails: the OUTBOUND names its one body, whose nullifiers are then spent.
+    pub fn apply_inbound(&mut self, transfer: &VerifiedCross) -> Result<(), VerifyError> {
+        self.check_state(transfer.inbound())?;
+        self.append(transfer.inbound())
+    }
+
+    fn append(&mut self, bundle: &Bundle) -> Result<(), VerifyError> {
         let nullifiers: Vec<Base> = bundle.actions.iter().map(|a| a.nullifier).collect();
         self.nullifiers.insert_all(&nullifiers).map_err(VerifyError::DoubleSpend)?;
         for action in &bundle.actions {
@@ -635,7 +709,7 @@ impl Ledger {
 impl Bundle {
     /// The standalone sighash, when there is no transaction body around the bundle.
     pub fn sighash(&self) -> [u8; 32] {
-        sighash(self.anchor, self.now, self.community, self.coin_community, &self.actions)
+        sighash(self.anchor, self.now, self.community, self.coin_community, &self.cross, &self.actions)
     }
 
     pub fn nullifiers(&self) -> Vec<Base> {
@@ -644,8 +718,17 @@ impl Bundle {
 }
 
 /// Everything that does not need the ledger state: the number of actions, no note spent twice
-/// within the bundle, signatures and proof. The cheap checks come first.
+/// within the bundle, signatures and proof. The cheap checks come first. Half of a cross community
+/// transfer is refused, it takes `cross::verify_cross`.
 pub fn verify_bundle_crypto(bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), VerifyError> {
+    if bundle.cross != Cross::Local {
+        return Err(VerifyError::CrossCommunity);
+    }
+    verify_part(bundle, sighash)
+}
+
+/// The same for any part. On its own it does **not** show that the value crossing is not negative.
+pub(crate) fn verify_part(bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), VerifyError> {
     let proof_size = proof_size(bundle.actions.len()).ok_or(VerifyError::WrongActionCount)?;
     if bundle.spend_auth_sigs.len() != bundle.actions.len() {
         return Err(VerifyError::WrongActionCount);
@@ -665,7 +748,14 @@ pub fn verify_bundle_crypto(bundle: &Bundle, sighash: &[u8; 32]) -> Result<(), V
             return Err(VerifyError::SpendAuth(i));
         }
     }
-    let cvs: Vec<pallas::Point> = bundle.actions.iter().map(|a| a.cv_net.into()).collect();
+    let mut cvs: Vec<pallas::Point> = bundle.actions.iter().map(|a| a.cv_net.into()).collect();
+    // `sum cv_net` commits to spent - created: what leaves with an OUTBOUND, minus what arrives
+    // with an INBOUND
+    match bundle.cross {
+        Cross::Local => {}
+        Cross::Outbound { cv, .. } => cvs.push((-cv).into()),
+        Cross::Inbound { cv } => cvs.push(cv.into()),
+    }
     let bvk = signature::binding_verification_key(&cvs, 0).ok_or(VerifyError::Binding)?;
     if !signature::verify_binding(&bvk, sighash, &bundle.binding_sig) {
         return Err(VerifyError::Binding);

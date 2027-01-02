@@ -70,7 +70,7 @@ fn main() {
     let build_request = |to, rng: &mut StdRng| {
         let unauthorized = build(community, community, ledger.tree.root(), now, vec![spend.clone()], outputs(to), Some(fvk.ovk), rng)
             .expect("build");
-        let body = wire::encode_transfer_body(now, 4, &unauthorized.shielded_bytes());
+        let body = wire::encode_transfer_body(now, 4, wire::Route::Local, &unauthorized.shielded_bytes());
         let request = unauthorized.signing_request(body);
         (unauthorized, request)
     };

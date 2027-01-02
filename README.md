@@ -55,15 +55,16 @@ And around that, a complete shielded transfer:
   history, nullifier set
 * `bundle.rs` — build a transfer (pair spends and outputs, pad with dummies, one proof for all
   actions), authorise it along the custody split, verify and apply it to a ledger
+* `cross.rs` — a transfer to another community with a hidden amount: two bundles, verified together
 * `wire.rs` — the bundle in the wire format of `shielded.proto`, decoded strictly
 * `signer.rs` — the device side of E5: check a transfer against the spending key, show what it
   pays, sign it
 * `wasm.rs` — the signer as a JavaScript module for a wallet app or browser extension
-* `ffi.rs` — C ABI for the node: verify a bundle, keep the tree, compute a creation commitment
+* `ffi.rs` — C ABI for the node: verify a bundle or both halves of a cross community transfer, keep the tree, compute a creation commitment
 * `circuit/fixed_bases_generated.rs` — the ECC window tables as constants; searching them at
   runtime used to cost 160 s before the first proof
 
-**Not implemented yet:** cross community transfers (`cross_community_cv`), note expiry and tree
+**Not implemented yet:** the time lock of transaction links (E8), note expiry and tree
 epochs (E10), persisting the tree in the node (it is rebuilt from the stored commitments).
 
 ## Measurements
@@ -242,6 +243,47 @@ gcc -std=c11 -Iinclude test/bundle_smoke.c -o bundle_smoke target/release/libgra
 ./bundle_smoke /tmp/sample
 ```
 
+## A transfer to another community (`cross.rs`)
+
+The value `x` leaves community A with an OUTBOUND and arrives in community B with an INBOUND, each
+a bundle on its own chain. Both carry `cross_community_cv = [x] V + [t] R`, so the amount stays
+hidden while the balance still holds:
+
+```text
+OUTBOUND on A   sum(cv_net) - cross_cv = [r]  R       spent - created =  x
+INBOUND  on B   sum(cv_net) + cross_cv = [r'] R       spent - created = -x
+```
+
+A negative `x` would make money in A. No extra circuit rules it out, the INBOUND does: its anchor is
+always the root of the **empty tree**, so the action circuit lets it spend only dummies of value 0, and
+`x` is the sum of the notes it creates, each range checked. So **A accepts an OUTBOUND only
+together with its valid INBOUND**. That also means the INBOUND is on A's chain and cannot get lost.
+
+* The OUTBOUND contains the hash of the INBOUND's body (`inbound_hash`). The INBOUND spends only
+  dummies, whose keys the server holds, so without that hash the server could exchange the
+  recipient after the owner has signed. The device checks and shows both halves
+  (`payment.communityId`).
+* Same `created_at` (decay counts from there on both sides, however late the INBOUND comes), same
+  origin of the coins, and each body names the other community.
+* The root of the empty tree never expires, so B needs no longer anchor history and no time window.
+* Left to the nodes of B: that the OUTBOUND is **confirmed on A**. A second INBOUND for it fails,
+  because the one body it names has nullifiers that are then spent. As long as an INBOUND may be
+  outstanding, B has to keep accepting its circuit version.
+
+Public are both communities, the time, the origin and that the two belong together; not the amount,
+sender or recipient.
+
+| 2 + 2 actions, Ryzen 7 5700G | 16 threads | 4 threads | 1 thread |
+|---|---|---|---|
+| build and prove both halves | 1.49 s | 2.32 s | 7.1 s |
+| verify both halves | 17 ms | 25 ms | 69 ms |
+
+Bodies and authorisations are 9.9 KB each: 19.8 KB on A (which keeps both), 9.9 KB on B.
+
+`tests_cross.rs` plays the attacker: negative amount (three ways), turned signs, halves with
+another amount, time or origin, exchanged recipient, a third community, redeeming twice, one half
+alone, and a server that shows the device a false INBOUND.
+
 ## Signing on the device (`signer.rs`)
 
 The server builds and proves; the owner's device signs. A device that signed a 32-byte hash
@@ -258,8 +300,8 @@ server  unauthorized.authorize(&body_sighash(&body), sigs, rng)
 node    grdzk_bundle_verify(.., grdzk_body_sighash(body), ..)
 ```
 
-`signer::review` recomputes the sighash from the body, accepts only a body that is a local
-shielded transfer and nothing else, checks every created note against its commitment, its
+`signer::review` recomputes the sighash from the body, accepts only a body that is a
+shielded transfer and nothing else (an OUTBOUND only with its INBOUND), checks every created note against its commitment, its
 ciphertexts and its memo, sorts the notes into payments and change, and signs only spends of
 its own key. `SigningRequest::encode`/`decode` is the transport format. `tests_signer.rs` plays
 the malicious server: swapped recipient, change to a foreign address, broken ciphertext, missing
@@ -283,7 +325,7 @@ creationAddress(spendingKey, year, month, communityId): string
 decodeAddress(text): { raw, communityId }
 reviewSigningRequest(spendingKey, communityId, request): Review
 signSigningRequest(spendingKey, communityId, request): { review, signatures }
-// Review = { createdAt, coinCommunity, payments: [{ address, value, kind, memo, freeMemo }], change, spends, sighash }
+// Review = { createdAt, coinCommunity, payments: [{ communityId, address, value, kind, memo, freeMemo }], change, spends, sighash }
 ```
 
 Every check that fails throws an `Error` with the reason (`CommitmentMismatch(0)`, …). Storing
@@ -345,8 +387,7 @@ Not fixed, because they are design decisions or missing features rather than bug
   unit.c does. A note returns unchanged while `value * ln 2 * age / year < 0.5` units: 100 GDD
   re-sent every 20 s, or 1 GDD every 38 minutes, never decays. Accepted for unit.c compatibility.
 * **E8 time lock and E10 expiry** are not in the circuit; `kind` and `expiry_epoch` are only
-  committed. Coins of other communities can be held and paid with, but there is no transfer that
-  brings them across yet (`cross_community_cv`).
+  committed.
 * The legacy skeleton ABI (`grdzk_prove`/`grdzk_verify`) proves nothing about notes; it is marked
   as such in the header.
 
@@ -406,7 +447,7 @@ proves and the device only signs 32 bytes.
 
 ```sh
 cargo build --release      # produces target/release/libgradido_blockchain_zk.{a,so}
-cargo test --release       # 127 tests, about half a minute; debug builds are much slower
+cargo test --release       # 139 tests, about half a minute; debug builds are much slower
 cargo test --release -- --ignored   # all 4252 unit.c vectors through both chains
 cargo run --release --example timing
 ```
@@ -457,7 +498,8 @@ grdzk_creation_commitment(community, amount, created_at, expiry, address43,
 
 `grdzk_bundle_verify` checks the proof, the signatures and that no note is spent twice within the
 bundle. Whether the anchor is known and the nullifiers are fresh is the node's state and therefore
-its job (`Ledger::verify` in Rust shows the order). The node takes anchor, nullifiers and commitments from `effects`, not from its own
+its job (`Ledger::verify` in Rust shows the order). A transfer between two communities goes through
+`grdzk_cross_verify` instead, which takes both halves; the header says what each side has to check. The node takes anchor, nullifiers and commitments from `effects`, not from its own
 protobuf parser: only the canonical encoding is accepted, but reading the proven values back is
 the simpler guarantee.
 

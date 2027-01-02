@@ -71,7 +71,7 @@ fn build_request(s: &mut Setup, outputs: Vec<OutputInfo>) -> (UnauthorizedBundle
     let ovk = s.spend.fvk.ovk;
     let unauthorized =
         build(community(), s.spend.note.note.coin_community, s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, Some(ovk), &mut s.rng).unwrap();
-    let body = wire::encode_transfer_body(NOW, 4, &unauthorized.shielded_bytes());
+    let body = wire::encode_transfer_body(NOW, 4, wire::Route::Local, &unauthorized.shielded_bytes());
     let request = unauthorized.signing_request(body);
     (unauthorized, request)
 }
@@ -119,7 +119,7 @@ fn a_swapped_recipient_is_caught() {
     let (_, evil) = build_request(&mut s, evil_outputs);
 
     // the real body pays Mallory, the openings claim Bob
-    let lie = SigningRequest { body: evil.body.clone(), outputs: honest.outputs.clone(), alphas: evil.alphas.clone() };
+    let lie = SigningRequest { body: evil.body.clone(), outputs: honest.outputs.clone(), ..evil.clone() };
     assert!(matches!(signer::review(&lie, &s.alice, community()), Err(ReviewError::CommitmentMismatch(_))));
 
     // with truthful openings the device shows Mallory, which is the point
@@ -149,7 +149,7 @@ fn a_ciphertext_that_does_not_match_the_note_is_caught() {
     let mut unauthorized =
         build(community(), s.spend.note.note.coin_community, s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, Some(ovk), &mut s.rng).unwrap();
     unauthorized.actions[0].encrypted.enc_ciphertext[10] ^= 1;
-    let body = wire::encode_transfer_body(NOW, 4, &unauthorized.shielded_bytes());
+    let body = wire::encode_transfer_body(NOW, 4, wire::Route::Local, &unauthorized.shielded_bytes());
     let request = unauthorized.signing_request(body);
     assert_eq!(signer::review(&request, &s.alice, community()), Err(ReviewError::CiphertextMismatch(0)));
 }
@@ -160,7 +160,7 @@ fn a_bundle_built_without_the_owners_ovk_is_refused() {
     let outputs = pay_bob(&s, 300_0000);
     let unauthorized =
         build(community(), s.spend.note.note.coin_community, s.ledger.tree.root(), NOW, vec![s.spend.clone()], outputs, None, &mut s.rng).unwrap();
-    let body = wire::encode_transfer_body(NOW, 4, &unauthorized.shielded_bytes());
+    let body = wire::encode_transfer_body(NOW, 4, wire::Route::Local, &unauthorized.shielded_bytes());
     let request = unauthorized.signing_request(body);
     assert!(matches!(signer::review(&request, &s.alice, community()), Err(ReviewError::CiphertextMismatch(_))));
 }
@@ -225,7 +225,7 @@ fn the_body_holds_a_local_transfer_and_nothing_else() {
     // an outbound cross community transfer
     let mut outbound = request.body.clone();
     outbound.extend_from_slice(&[0x20, 0x02]);
-    assert_eq!(review(outbound), Err(ReviewError::Body(WireError::CrossCommunityNotSupported)));
+    assert_eq!(review(outbound), Err(ReviewError::Body(WireError::WrongLength("other_community_uuid"))));
 
     // the bundle twice
     let mut twice = request.body.clone();
@@ -236,7 +236,7 @@ fn the_body_holds_a_local_transfer_and_nothing_else() {
     assert_eq!(review(twice), Err(ReviewError::Body(WireError::NotCanonical("shielded_transfer"))));
 
     // another time than the one the notes were built for
-    let shifted = wire::encode_transfer_body(NOW + 60, 4, &bundle);
+    let shifted = wire::encode_transfer_body(NOW + 60, 4, wire::Route::Local, &bundle);
     assert!(matches!(review(shifted), Err(ReviewError::CommitmentMismatch(_))));
 }
 
@@ -247,7 +247,7 @@ fn signatures_are_bound_to_the_body() {
     let outputs = pay_bob(&s, 300_0000);
     let (unauthorized, request) = build_request(&mut s, outputs);
     let (_, signatures) = signer::sign(&request, &s.alice, community(), &mut s.rng).unwrap();
-    let other_body = wire::encode_transfer_body(NOW, 5, &unauthorized.shielded_bytes());
+    let other_body = wire::encode_transfer_body(NOW, 5, wire::Route::Local, &unauthorized.shielded_bytes());
     let bundle = unauthorized.authorize(&body_sighash(&other_body), signatures, &mut s.rng);
     assert!(bundle.is_err(), "authorize checks the device signatures against the sighash");
 }
@@ -303,8 +303,8 @@ fn the_origin_of_the_coins_is_checked_and_shown() {
     let (review, signatures) = signer::sign(&request, &s.alice, community(), &mut s.rng).expect("honest request");
     assert_eq!(review.coin_community, foreign);
 
-    let relabelled = wire::encode_shielded(unauthorized.anchor, community(), &unauthorized.actions);
-    let lie = SigningRequest { body: wire::encode_transfer_body(NOW, 4, &relabelled), ..request.clone() };
+    let relabelled = wire::encode_shielded(unauthorized.anchor, community(), &unauthorized.cross, &unauthorized.actions);
+    let lie = SigningRequest { body: wire::encode_transfer_body(NOW, 4, wire::Route::Local, &relabelled), ..request.clone() };
     assert!(matches!(signer::review(&lie, &s.alice, community()), Err(ReviewError::CommitmentMismatch(_))));
 
     let sighash = body_sighash(&request.body);
